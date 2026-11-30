@@ -3,10 +3,12 @@ Main inference script for model inference.
 """
 
 import argparse
+import gc
 import torch
 import os
 import json, csv
 import math
+import tempfile
 import sys
 import shlex
 import time
@@ -27,7 +29,7 @@ import re
 import warnings
 import subprocess
 import datetime
-from typing import Dict, Any, Union
+from typing import Dict, Any, List, NamedTuple, Optional, Union
 from transformers import (
     AutoTokenizer,
     AutoModelForCausalLM,
@@ -38,6 +40,7 @@ from utils.api_utils import generate_response_by_api
 from utils.image_utils import fetch_image
 from utils.media_utils import collect_media_sources
 from utils.structured_output import (
+    check_thinking_schema,
     column_cells,
     compile_json_schema,
     enum_fields,
@@ -154,6 +157,115 @@ def build_chat_messages(config, example):
         "content": format_template_prompt(config.user_prompt, example, config),
     })
     return messages
+
+
+class RowPrompt(NamedTuple):
+    """One row's model input: chat turns (with tools) or a flat prompt string."""
+    messages: Optional[List[Dict[str, Any]]] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    full_prompt: Optional[str] = None
+    system_text: Optional[str] = None
+    user_text: Optional[str] = None
+
+
+def build_row_prompt(config, example):
+    """Build a row's input for the configured mode.
+
+    Tool-calling mode uses the row's conversation, split (chat) mode builds
+    system/user turns, and legacy flat mode builds one templated prompt from
+    system_prompt. Raises InvalidConversation for a malformed conversation.
+    """
+    if config.messages_column:
+        conversation = normalize_prompt_conversation(
+            example.get(config.messages_column),
+            tools=example.get(config.tools_column) if config.tools_column else None,
+            system_prompt=config.system_prompt or None,
+        )
+        return RowPrompt(messages=conversation["messages"], tools=conversation["tools"])
+    if config.split_mode:
+        messages = build_chat_messages(config, example)
+        return RowPrompt(
+            messages=messages,
+            system_text=messages[0]["content"] if messages[0]["role"] == "system" else None,
+            user_text=messages[-1]["content"],
+        )
+    if has_template_placeholders(config.system_prompt):
+        return RowPrompt(full_prompt=format_template_prompt(config.system_prompt, example, config))
+    raise ValueError(
+        "system_prompt configuration is missing in the template, "
+        "or the required placeholder is not present in system_prompt."
+    )
+
+
+def build_result_row(
+    config,
+    example,
+    response,
+    confidence,
+    *,
+    checkpoint_name,
+    is_multi_checkpoint,
+    schema_result=None,
+    thinking=False,
+    reasoning="",
+    tools=None,
+    tokenizer=None,
+):
+    """One output row: the dataset columns first, then the generated columns."""
+    result = {}
+    conversation_columns = {config.messages_column, config.tools_column} - {None}
+    for col in config.dataset_columns:
+        value = example.get(col, "")
+        if col in conversation_columns and not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False)
+        result[col] = value
+
+    if is_multi_checkpoint:
+        result[getattr(config, 'checkpoint_column', 'checkpoint')] = checkpoint_name
+
+    result[getattr(config, 'response_column', 'response')] = response
+    result[getattr(config, 'confidence_column', 'confidence')] = confidence
+    json_schema = getattr(config, 'json_schema', None)
+    if json_schema is not None:
+        result[config.parse_ok_column], result[config.schema_error_column] = (
+            schema_result or validate_json_response(response, json_schema)
+        )
+    if thinking:
+        result[config.reasoning_column] = reasoning
+    if config.messages_column:
+        result[config.tool_calls_column] = json.dumps(
+            parse_tool_calls(response, tools, tokenizer), ensure_ascii=False
+        )
+    return result
+
+
+def _print_debug_prompt(dataset_idx, row_prompt):
+    print(f"\n{'='*50}")
+    print(f"DEBUG - Example {dataset_idx + 1}")
+    print(f"{'='*50}")
+    if row_prompt.messages is not None:
+        print("CHAT MESSAGES:")
+        for msg in row_prompt.messages:
+            print(f"[{msg['role']}] {msg['content']}")
+            if msg.get('tool_calls'):
+                print(f"[{msg['role']} tool_calls] {json.dumps(msg['tool_calls'])}")
+    else:
+        print("FULL PROMPT:")
+        print(f"{row_prompt.full_prompt}")
+    print(f"\n{'-'*30}")
+
+
+def _print_debug_response(response):
+    print("Response (truncated):")
+    # Avoid logging the full response to prevent leaking sensitive data
+    response_str = str(response)
+    max_log_length = 200
+    if len(response_str) > max_log_length:
+        safe_preview = response_str[:max_log_length] + "...[truncated]"
+    else:
+        safe_preview = response_str
+    print(safe_preview)
+    print(f"{'='*50}\n")
 
 
 def parse_args():
@@ -524,13 +636,14 @@ def _launch_inference_workers(args):
     return 0
 
 
-def _resolve_model_identifier(config):
+def _resolve_model_identifier(config, download_dir=None):
     """Resolve config -> (model_identifier, is_local, s3_tmp_dir).
 
     Picks model_path (local/S3) over model (HuggingFace hub), downloads s3://
-    URIs into a temp dir, normalizes relative local paths, and verifies local
-    paths exist. s3_tmp_dir (or None) is returned so the caller can clean it up
-    after loading. Shared by the text and VLM loaders.
+    URIs into download_dir (default: a new temp dir), normalizes relative local
+    paths, and verifies local paths exist. s3_tmp_dir (or None) is returned so
+    the caller can clean it up after loading. Shared by the text and VLM
+    loaders and the vLLM path.
     """
     import shutil
     import tempfile
@@ -550,7 +663,9 @@ def _resolve_model_identifier(config):
     # Download from S3 to a temp directory if given an s3:// URI
     s3_tmp_dir = None
     if is_local and model_identifier.startswith("s3://"):
-        s3_tmp_dir = tempfile.mkdtemp(prefix="fai_rl_s3_model_")
+        if download_dir:
+            os.makedirs(download_dir, exist_ok=True)
+        s3_tmp_dir = download_dir or tempfile.mkdtemp(prefix="fai_rl_s3_model_")
         print(f"Downloading model from S3: {model_identifier} -> {s3_tmp_dir}")
         try:
             download_directory_from_s3(
@@ -924,6 +1039,23 @@ def fetch_example_videos(config, example):
     return videos, metadata
 
 
+def render_vlm_chat(processor, config, prompt_text, num_images, num_videos, system_text=None):
+    """Render one user turn with an image/video placeholder per item, then the text."""
+    content = [{"type": "image"} for _ in range(num_images)]
+    content += [{"type": "video"} for _ in range(num_videos)]
+    content.append({"type": "text", "text": prompt_text})
+    messages = []
+    if system_text:
+        messages.append({"role": "system", "content": [{"type": "text", "text": system_text}]})
+    messages.append({"role": "user", "content": content})
+    return processor.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        **_chat_template_kwargs(config),
+    )
+
+
 def generate_vlm_response(
     model,
     processor,
@@ -945,20 +1077,7 @@ def generate_vlm_response(
     as a system-role turn.
     """
     videos = videos or []
-    content = [{"type": "image"} for _ in images]
-    content += [{"type": "video"} for _ in videos]
-    content.append({"type": "text", "text": prompt_text})
-    messages = []
-    if system_text:
-        messages.append({"role": "system", "content": [{"type": "text", "text": system_text}]})
-    messages.append({"role": "user", "content": content})
-
-    text = processor.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=True,
-        **_chat_template_kwargs(config),
-    )
+    text = render_vlm_chat(processor, config, prompt_text, len(images), len(videos), system_text)
     processor_kwargs = {
         "text": [text],
         "images": images if images else None,
@@ -1016,6 +1135,200 @@ def _check_output_columns(config, is_multi_checkpoint):
         )
 
 
+_VLLM_MODEL_PATH_FILE = "model_path"
+
+
+def _distributed_barrier(world_size):
+    if world_size > 1:
+        torch.distributed.barrier()
+
+
+def _prepare_vllm_model(config, is_vlm, work_dir):
+    """Return a model vLLM can load: a Hub id, a local dir, or a merged copy in work_dir.
+
+    s3:// checkpoints are downloaded into work_dir. vLLM cannot load a PEFT
+    adapter as a model, so adapters are merged into their base model with the
+    transformers loaders and saved to work_dir.
+    """
+    import shutil
+
+    download_dir = os.path.join(work_dir, "download")
+    model_identifier, is_local, _ = _resolve_model_identifier(config, download_dir=download_dir)
+    if not (is_local and os.path.exists(os.path.join(model_identifier, "adapter_config.json"))):
+        return model_identifier
+
+    merged_dir = os.path.join(work_dir, "merged")
+    original_model_path = config.model_path
+    config.model_path = model_identifier
+    try:
+        loader = load_vlm_model_and_processor if is_vlm else load_model_and_tokenizer
+        model, tokenizer = loader(config)
+    finally:
+        config.model_path = original_model_path
+    print(f"Saving merged model for vLLM to {merged_dir}")
+    model.save_pretrained(merged_dir)
+    tokenizer.save_pretrained(merged_dir)
+    del model, tokenizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    shutil.rmtree(download_dir, ignore_errors=True)
+    return merged_dir
+
+
+def _shared_vllm_model(config, is_vlm, work_dir, local_rank, world_size):
+    """Prepare the model once per node (local rank 0) and share its path with the other ranks."""
+    marker = os.path.join(work_dir, _VLLM_MODEL_PATH_FILE)
+    if local_rank == 0:
+        os.makedirs(work_dir, exist_ok=True)
+        model_source = _prepare_vllm_model(config, is_vlm, work_dir)
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(model_source)
+    _distributed_barrier(world_size)
+    with open(marker, encoding="utf-8") as f:
+        return f.read()
+
+
+def _load_prompt_renderer(model_source, is_vlm):
+    """The tokenizer (or VLM processor) that renders prompts the way the transformers path does."""
+    if is_vlm:
+        return AutoProcessor.from_pretrained(model_source)
+    try:
+        return AutoTokenizer.from_pretrained(model_source)
+    except Exception as e:
+        print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
+        return AutoTokenizer.from_pretrained(model_source, trust_remote_code=True)
+
+
+def _vllm_row_input(config, example, row_prompt, renderer, is_vlm):
+    from inference.vllm_inference import text_prompt, vlm_prompt
+
+    if not is_vlm:
+        return text_prompt(
+            renderer,
+            _chat_template_kwargs(config),
+            messages=row_prompt.messages,
+            prompt=row_prompt.full_prompt,
+            tools=row_prompt.tools,
+        )
+    images = fetch_example_images(config, example)
+    videos, video_metadata = fetch_example_videos(config, example)
+    if row_prompt.messages is not None:
+        text, system_text = row_prompt.user_text, row_prompt.system_text
+    else:
+        text, system_text = row_prompt.full_prompt, None
+    rendered = render_vlm_chat(renderer, config, text, len(images), len(videos), system_text)
+    return vlm_prompt(rendered, images, videos, video_metadata)
+
+
+def _run_vllm_checkpoint(
+    config,
+    data_split,
+    *,
+    checkpoint_idx,
+    checkpoint_name,
+    is_vlm,
+    is_multi_checkpoint,
+    run_id,
+    debug=False,
+):
+    """Generate this rank's shard of one checkpoint with vLLM and return its result rows."""
+    import shutil
+    from inference.vllm_inference import VLLM_CHUNK_ROWS, VllmGenerator, dp_layout
+
+    rank, local_rank, world_size = _distributed_context()
+    shard, num_shards, keeps_results = dp_layout(rank, world_size, config.vllm_tensor_parallel_size)
+    work_dir = os.path.join(
+        tempfile.gettempdir(), f"fai_rl_vllm_{run_id or uuid.uuid4().hex}_{checkpoint_idx}"
+    )
+    model_source = _shared_vllm_model(config, is_vlm, work_dir, local_rank, world_size)
+    renderer = _load_prompt_renderer(model_source, is_vlm)
+    tokenizer = getattr(renderer, "tokenizer", renderer)
+
+    json_schema = getattr(config, 'json_schema', None)
+    thinking = False
+    if json_schema is not None:
+        thinking = resolve_thinking(
+            renderer,
+            getattr(config, 'enable_thinking', None),
+            chat_mode=is_vlm or config.split_mode,
+        )
+        check_thinking_schema(renderer, thinking)
+
+    print(f"Rank {rank}: loading vLLM engine from {model_source} (shard {shard + 1}/{num_shards})")
+    generator = VllmGenerator(model_source, config, rank=rank, world_size=world_size)
+    results = []
+    shard_indices = list(range(shard, len(data_split), num_shards))
+    try:
+        for start in range(0, len(shard_indices), VLLM_CHUNK_ROWS):
+            # (dataset_idx, example, row_prompt, vllm input or the error building it)
+            rows = []
+            for dataset_idx in shard_indices[start:start + VLLM_CHUNK_ROWS]:
+                example = data_split[dataset_idx]
+                try:
+                    row_prompt = build_row_prompt(config, example)
+                except InvalidConversation as e:
+                    print(f"Error processing example {dataset_idx}: {e}")
+                    continue
+                if debug:
+                    _print_debug_prompt(dataset_idx, row_prompt)
+                try:
+                    row_input = _vllm_row_input(config, example, row_prompt, renderer, is_vlm)
+                except Exception as e:
+                    row_input = e
+                rows.append((dataset_idx, example, row_prompt, row_input))
+
+            ready = [row for row in rows if not isinstance(row[3], Exception)]
+            generated = dict(zip(
+                (row[0] for row in ready),
+                generator.generate([row[3] for row in ready], json_schema, thinking),
+            ))
+
+            for dataset_idx, example, row_prompt, row_input in rows:
+                output = row_input if isinstance(row_input, Exception) else generated[dataset_idx]
+                schema_result, reasoning = None, ""
+                if isinstance(output, Exception):
+                    print(f"Error processing example {dataset_idx}: {output}")
+                    if json_schema is None:
+                        continue
+                    response, confidence = "", None
+                    schema_result = (False, f"generation failed: {type(output).__name__}: {output}")
+                else:
+                    response, confidence = output
+                    if thinking:
+                        reasoning, response = split_reasoning(response)
+                    if debug:
+                        _print_debug_response(response)
+                result = build_result_row(
+                    config,
+                    example,
+                    response,
+                    confidence,
+                    checkpoint_name=checkpoint_name,
+                    is_multi_checkpoint=is_multi_checkpoint,
+                    schema_result=schema_result,
+                    thinking=thinking,
+                    reasoning=reasoning,
+                    tools=row_prompt.tools,
+                    tokenizer=tokenizer,
+                )
+                if world_size > 1:
+                    result[_RESULT_ORDER_COLUMN] = checkpoint_idx * len(data_split) + dataset_idx
+                results.append(result)
+            print(
+                f"Rank {rank}: generated {min(start + VLLM_CHUNK_ROWS, len(shard_indices))}"
+                f"/{len(shard_indices)} rows of shard {shard + 1}/{num_shards}"
+            )
+    finally:
+        generator.close()
+        _distributed_barrier(world_size)
+        if local_rank == 0:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    # Every rank of a tensor-parallel group generated the same rows; the first one reports them.
+    return results if keeps_results else []
+
+
 def run_inference(config, debug=False):
     """Run inference on the specified dataset."""
     rank, _, world_size = _distributed_context()
@@ -1027,6 +1340,10 @@ def run_inference(config, debug=False):
     # API requires both model and api_key
     use_api = (hasattr(config, 'model') and config.model is not None) and \
               (hasattr(config, 'api_key') and config.api_key is not None)
+
+    if config.use_vllm and get_device_type() != "cuda":
+        logger.warning("Disabled vLLM inference (needs CUDA); generating with transformers")
+        config.use_vllm = False
 
     # Multimodal (VLM) mode is enabled by setting image_columns in the recipe.
     is_vlm = is_vlm_inference(config)
@@ -1103,7 +1420,22 @@ def run_inference(config, debug=False):
                 # Using HuggingFace model directly
                 print(f"Using vanilla HuggingFace model: {config.model}")
                 checkpoint_name = config.model
-            
+
+            if config.use_vllm:
+                checkpoint_results = _run_vllm_checkpoint(
+                    config,
+                    data_split,
+                    checkpoint_idx=checkpoint_idx,
+                    checkpoint_name=checkpoint_name,
+                    is_vlm=is_vlm,
+                    is_multi_checkpoint=is_multi_checkpoint,
+                    run_id=run_id,
+                    debug=debug,
+                )
+                all_results.extend(checkpoint_results)
+                print(f"Completed checkpoint {checkpoint_idx + 1}/{len(checkpoint_paths)}: {len(checkpoint_results)} examples processed")
+                continue
+
             # Load model + (tokenizer | processor) for this checkpoint. In VLM
             # mode `tokenizer` holds the AutoProcessor.
             if is_vlm:
@@ -1132,38 +1464,13 @@ def run_inference(config, debug=False):
             )
         ):
             example = data_split[dataset_idx]
-            tools = None
-            # Tool-calling mode: the row's conversation. Split (chat) mode: build
-            # system/user turns. Legacy flat mode: build a single templated prompt
-            # string from system_prompt.
-            if config.messages_column:
-                try:
-                    conversation = normalize_prompt_conversation(
-                        example.get(config.messages_column),
-                        tools=example.get(config.tools_column) if config.tools_column else None,
-                        system_prompt=config.system_prompt or None,
-                    )
-                except InvalidConversation as e:
-                    print(f"Error processing example {dataset_idx}: {e}")
-                    continue
-                messages, tools = conversation["messages"], conversation["tools"]
-                full_prompt = None
-            elif config.split_mode:
-                messages = build_chat_messages(config, example)
-                system_text = messages[0]["content"] if messages[0]["role"] == "system" else None
-                user_text = messages[-1]["content"]
-                full_prompt = None
-            else:
-                messages = None
-                # Check if system_prompt contains template placeholders
-                if has_template_placeholders(config.system_prompt):
-                    # Use template formatting
-                    full_prompt = format_template_prompt(config.system_prompt, example, config)
-                else:
-                    raise ValueError(
-                        "system_prompt configuration is missing in the template, "
-                        "or the required placeholder is not present in system_prompt."
-                    )
+            try:
+                row_prompt = build_row_prompt(config, example)
+            except InvalidConversation as e:
+                print(f"Error processing example {dataset_idx}: {e}")
+                continue
+            messages, tools, full_prompt = row_prompt.messages, row_prompt.tools, row_prompt.full_prompt
+            system_text, user_text = row_prompt.system_text, row_prompt.user_text
 
             # Generate response
             try:
@@ -1176,19 +1483,7 @@ def run_inference(config, debug=False):
                     else None
                 )
                 if debug:
-                    print(f"\n{'='*50}")
-                    print(f"DEBUG - Example {dataset_idx + 1}")
-                    print(f"{'='*50}")
-                    if messages is not None:
-                        print("CHAT MESSAGES:")
-                        for msg in messages:
-                            print(f"[{msg['role']}] {msg['content']}")
-                            if msg.get('tool_calls'):
-                                print(f"[{msg['role']} tool_calls] {json.dumps(msg['tool_calls'])}")
-                    else:
-                        print("FULL PROMPT:")
-                        print(f"{full_prompt}")
-                    print(f"\n{'-'*30}")
+                    _print_debug_prompt(dataset_idx, row_prompt)
 
                 # Choose the appropriate response generation method based on config
                 if use_api:
@@ -1251,16 +1546,7 @@ def run_inference(config, debug=False):
                     reasoning, response = split_reasoning(response)
 
                 if debug:
-                    print("Response (truncated):")
-                    # Avoid logging the full response to prevent leaking sensitive data
-                    response_str = str(response)
-                    max_log_length = 200
-                    if len(response_str) > max_log_length:
-                        safe_preview = response_str[:max_log_length] + "...[truncated]"
-                    else:
-                        safe_preview = response_str
-                    print(safe_preview)
-                    print(f"{'='*50}\n")
+                    _print_debug_response(response)
 
             except Exception as e:
                 print(f"Error processing example {dataset_idx}: {e}")
@@ -1269,37 +1555,19 @@ def run_inference(config, debug=False):
                 response, confidence = "", None
                 schema_result = (False, f"generation failed: {type(e).__name__}: {e}")
 
-            # Store the result with dataset columns first, then response column
-            result = {}
-
-            # Add dataset columns first
-            conversation_columns = {config.messages_column, config.tools_column} - {None}
-            for col in config.dataset_columns:
-                value = example.get(col, "")
-                if col in conversation_columns and not isinstance(value, str):
-                    value = json.dumps(value, ensure_ascii=False)
-                result[col] = value
-
-            # Add checkpoint column if multi-checkpoint inference
-            if is_multi_checkpoint:
-                checkpoint_col = getattr(config, 'checkpoint_column', 'checkpoint')
-                result[checkpoint_col] = checkpoint_name
-
-            # Add response column after dataset columns
-            response_col = getattr(config, 'response_column', 'response')
-            result[response_col] = response
-            confidence_col = getattr(config, 'confidence_column', 'confidence')
-            result[confidence_col] = confidence
-            if json_schema is not None:
-                result[config.parse_ok_column], result[config.schema_error_column] = (
-                    schema_result or validate_json_response(response, json_schema)
-                )
-            if thinking:
-                result[config.reasoning_column] = reasoning
-            if config.messages_column:
-                result[config.tool_calls_column] = json.dumps(
-                    parse_tool_calls(response, tools, tokenizer), ensure_ascii=False
-                )
+            result = build_result_row(
+                config,
+                example,
+                response,
+                confidence,
+                checkpoint_name=checkpoint_name,
+                is_multi_checkpoint=is_multi_checkpoint,
+                schema_result=schema_result,
+                thinking=thinking,
+                reasoning=reasoning,
+                tools=tools,
+                tokenizer=tokenizer,
+            )
             if world_size > 1:
                 result[_RESULT_ORDER_COLUMN] = (
                     checkpoint_idx * len(data_split) + dataset_idx

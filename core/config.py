@@ -624,8 +624,22 @@ class InferenceConfig:
     json_schema_from_column: Optional[str] = None
     json_schema_infer_enums: bool = True  # False: inferred strings never become enums
 
+    # Generate with vLLM instead of transformers' generate() (CUDA only; install
+    # the vllm extra). Each rank runs one vLLM engine on its GPU and generates its
+    # whole shard in batches. The settings mirror training.vllm_*.
+    use_vllm: bool = False
+    # Share of each GPU vLLM reserves for its weights and KV cache.
+    vllm_gpu_memory_utilization: float = 0.9
+    # GPUs per vLLM engine; must divide --num-gpus. Each group of this many ranks
+    # shares one engine and one shard of the dataset.
+    vllm_tensor_parallel_size: int = 1
+    # Longest prompt plus completion vLLM accepts. None uses the model's maximum;
+    # a smaller value shrinks the KV cache vLLM must fit at startup.
+    vllm_max_model_length: Optional[int] = None
+
     def __post_init__(self):
         validate_structured_output_config(self)
+        self._validate_vllm()
         if self.tools_column and not self.messages_column:
             raise ValueError("inference.tools_column requires inference.messages_column")
         if self.messages_column:
@@ -647,6 +661,21 @@ class InferenceConfig:
                     f"inference.messages_column cannot be combined with {', '.join(conflicts)}; "
                     "tool-calling inference runs local text models on whole conversations"
                 )
+
+    def _validate_vllm(self):
+        if not 0 < float(self.vllm_gpu_memory_utilization) <= 1:
+            raise ValueError(
+                "inference.vllm_gpu_memory_utilization must be in (0, 1], "
+                f"got {self.vllm_gpu_memory_utilization}"
+            )
+        if self.vllm_tensor_parallel_size < 1:
+            raise ValueError("inference.vllm_tensor_parallel_size must be at least 1")
+        if self.vllm_max_model_length is not None and self.vllm_max_model_length <= 0:
+            raise ValueError("inference.vllm_max_model_length must be positive when set")
+        if self.use_vllm and self.model is not None and self.api_key is not None:
+            raise ValueError(
+                "inference.use_vllm runs local models; remove api_key or use_vllm"
+            )
 
     @property
     def split_mode(self) -> bool:

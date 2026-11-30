@@ -54,7 +54,8 @@ cuda = [
     "deepspeed==0.18.8",
     "mpi4py==4.1.1",
 ]
-# vLLM rollout generation for GRPO/GSPO (training.use_vllm). Linux/NVIDIA only;
+# vLLM rollout generation for GRPO/GSPO (training.use_vllm) and inference
+# (inference.use_vllm). Linux/NVIDIA only;
 # 0.28.0 is the newest release whose torch/transformers pins match ours.
 vllm = [
     "vllm==0.28.0",

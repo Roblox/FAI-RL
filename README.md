@@ -88,8 +88,10 @@ pip install "FAI-RL[cuda]"
 
 > The `[cuda]` extra is Linux/NVIDIA only. On macOS, omit it: `pip install -e .`
 
-> For faster GRPO/GSPO rollouts, add the `[vllm]` extra (also Linux/NVIDIA only):
-> `pip install -e ".[cuda,vllm]"`. See [vLLM Rollouts](./trainers/README.md#vllm-rollouts).
+> For faster GRPO/GSPO rollouts and inference, add the `[vllm]` extra (also
+> Linux/NVIDIA only): `pip install -e ".[cuda,vllm]"`. See
+> [vLLM Rollouts](./trainers/README.md#vllm-rollouts) and
+> [vLLM Inference](./inference/README.md#vllm-inference).
 
 
 > **Package**: [https://pypi.org/project/FAI-RL/](https://pypi.org/project/FAI-RL/)
@@ -215,6 +217,7 @@ All algorithms support three efficiency modes:
 Additional features supported across all algorithms:
 - ✅ Multi-GPU training with DeepSpeed ZeRO-3 (TRL engine) or `torchrun` data parallelism
 - ✅ vLLM rollout generation for GRPO, GRPO_VLM, and GSPO, colocated on the training GPUs or on a separate server
+- ✅ vLLM inference (`inference.use_vllm`) for text, VLM, tool-calling, and JSON-schema runs
 - ✅ Gradient checkpointing for memory efficiency
 - ✅ Custom reward functions and dataset templates
 - ✅ Weights & Biases integration for experiment tracking

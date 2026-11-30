@@ -1,0 +1,36 @@
+# vLLM Inference with Qwen3-4B
+# Setting `use_vllm: true` generates with vLLM instead of transformers' generate():
+# each GPU runs one vLLM engine and answers its share of the rows in batches.
+# Output columns are the same as with transformers.
+#
+#   pip install "FAI-RL[vllm]"
+#   fai-rl-inference --recipe recipes/inference/qwen3_4b_vllm.yaml --num-gpus 8
+
+inference:
+  # Model Configuration - Vanilla HuggingFace model (model_paths takes local,
+  # S3, and LoRA checkpoints; LoRA adapters are merged before vLLM loads them)
+  model: "Qwen/Qwen3-4B"
+
+  # Path to save inference results (CSV format with input columns + response column)
+  output_file: "outputs/qwen3-4b-vllm-infer.csv"
+
+  # Dataset Configuration for a local file (relative to the launch directory)
+  dataset_name: "data/sft/example_inference_data.csv"
+  dataset_split: ""                    # Used for Hub ids only; ignored for local files
+  dataset_columns: ["question"]        # Columns available to the prompt below
+
+  # Chat mode prompt; the model's chat template is applied
+  user_prompt: "Answer briefly: {question}"
+  enable_thinking: false               # Qwen3-4B is hybrid: true thinks first
+
+  # vLLM
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.9     # Share of each GPU for weights and KV cache
+  vllm_tensor_parallel_size: 1         # GPUs per engine; must divide --num-gpus
+  vllm_max_model_length: 8192          # Longest prompt + answer; null = model maximum
+
+  # Generation Parameters
+  temperature: 0.7            # Sampling temperature
+  top_p: 0.9                  # Nucleus sampling threshold
+  max_new_tokens: 512         # Maximum tokens to generate
+  do_sample: true             # false = greedy decoding

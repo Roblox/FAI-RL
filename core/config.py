@@ -22,6 +22,11 @@ class ModelConfig:
     load_in_8bit: bool = False
     load_in_4bit: bool = False
     use_flash_attention: bool = False
+    # FlashAttention generation used when use_flash_attention is True: 2 or 4.
+    # 4 falls back to 2 without the flash-attn-4 package or a Hopper or newer
+    # GPU. It supports fewer head dims than 2 (64, 96, 128, 192, 256), so enable
+    # it per model; an unsupported head dim fails at the first forward pass.
+    flash_attention_version: int = 2
     # Quantization configuration for QLoRA
     bnb_4bit_compute_dtype: str = "bfloat16"
     bnb_4bit_quant_type: str = "nf4"
@@ -65,6 +70,7 @@ class ModelConfig:
             "load_in_8bit": self.load_in_8bit,
             "load_in_4bit": self.load_in_4bit,
             "use_flash_attention": self.use_flash_attention,
+            "flash_attention_version": self.flash_attention_version,
             "bnb_4bit_compute_dtype": self.bnb_4bit_compute_dtype,
             "bnb_4bit_quant_type": self.bnb_4bit_quant_type,
             "bnb_4bit_use_double_quant": self.bnb_4bit_use_double_quant,

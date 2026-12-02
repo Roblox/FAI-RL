@@ -587,11 +587,14 @@ class BaseTrainer(ABC):
         }
 
         attn_impl = resolve_transformers_attn_implementation(
-            self.config.model.use_flash_attention
+            self.config.model.use_flash_attention,
+            self.config.model.flash_attention_version,
         )
         if attn_impl is not None:
             model_kwargs["attn_implementation"] = attn_impl
-            if attn_impl == "flash_attention_2":
+            if attn_impl == "flash_attention_4":
+                self.logger.info("Using Flash Attention 4.")
+            elif attn_impl == "flash_attention_2":
                 self.logger.info("Using Flash Attention 2.")
             elif attn_impl == "sdpa":
                 self.logger.info("Using PyTorch SDPA for attention.")

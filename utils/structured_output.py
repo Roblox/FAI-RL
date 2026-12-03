@@ -75,14 +75,31 @@ def resolve_thinking(tokenizer, enable_thinking: Optional[bool], chat_mode: bool
     return default == on
 
 
-def compile_json_schema(model, tokenizer, json_schema: Dict[str, Any], thinking: bool = False):
-    xgr = _require("xgrammar")
+def check_thinking_schema(tokenizer, thinking: bool) -> None:
+    """Fail at startup when json_schema with thinking targets a model that cannot think."""
     tokenizer = getattr(tokenizer, "tokenizer", tokenizer)  # VLM processors wrap a tokenizer
     if thinking and not _has_thinking_mode(tokenizer):
         raise ValueError(
             "enable_thinking with json_schema needs a thinking model whose chat template "
             f"uses <think>...{THINK_END}"
         )
+
+
+def thinking_json_structural_tag(json_schema: Dict[str, Any]):
+    """Free text up to THINK_END (no token budget), then only schema-valid JSON."""
+    xgr = _require("xgrammar")
+    from xgrammar.structural_tag import AnyTextFormat, JSONSchemaFormat, SequenceFormat
+    from xgrammar.structural_tag import TagFormat
+
+    think = TagFormat(begin="", content=AnyTextFormat(), end=THINK_END)
+    answer = JSONSchemaFormat(json_schema=json_schema, max_whitespace_cnt=1)
+    return xgr.StructuralTag(format=SequenceFormat(elements=[think, answer]))
+
+
+def compile_json_schema(model, tokenizer, json_schema: Dict[str, Any], thinking: bool = False):
+    xgr = _require("xgrammar")
+    tokenizer = getattr(tokenizer, "tokenizer", tokenizer)  # VLM processors wrap a tokenizer
+    check_thinking_schema(tokenizer, thinking)
     output_embeddings = model.get_output_embeddings()
     tokenizer_info = xgr.TokenizerInfo.from_huggingface(
         tokenizer,
@@ -96,15 +113,7 @@ def compile_json_schema(model, tokenizer, json_schema: Dict[str, Any], thinking:
         if not thinking:
             # Compact whitespace keeps the model from padding the JSON indefinitely.
             return compiler.compile_json_schema(json.dumps(json_schema), any_whitespace=False)
-        from xgrammar.structural_tag import AnyTextFormat, JSONSchemaFormat, SequenceFormat
-        from xgrammar.structural_tag import TagFormat
-
-        # Free text up to THINK_END (no token budget), then only schema-valid JSON.
-        think = TagFormat(begin="", content=AnyTextFormat(), end=THINK_END)
-        answer = JSONSchemaFormat(json_schema=json_schema, max_whitespace_cnt=1)
-        return compiler.compile_structural_tag(
-            xgr.StructuralTag(format=SequenceFormat(elements=[think, answer]))
-        )
+        return compiler.compile_structural_tag(thinking_json_structural_tag(json_schema))
     except Exception as e:
         raise ValueError(f"json_schema could not be compiled for constrained decoding: {e}") from e
 

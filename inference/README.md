@@ -59,6 +59,42 @@ memory for the complete model. Without `--num-gpus`, inference remains a
 single-process run and `device_map="auto"` may shard a model across visible GPUs
 only when needed for model capacity.
 
+### vLLM Inference
+
+Set `use_vllm: true` to generate with [vLLM](https://docs.vllm.ai) instead of
+transformers' `generate()`. It needs CUDA and the `vllm` extra
+(`pip install -e ".[vllm]"`); on CPU or MPS inference falls back to transformers
+with a warning. See `recipes/inference/qwen3_4b_vllm.yaml`.
+
+```yaml
+inference:
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.9  # Share of each GPU for weights and KV cache
+  vllm_tensor_parallel_size: 1      # GPUs per engine; must divide --num-gpus
+  vllm_max_model_length: 8192       # Longest prompt + answer; null = model maximum
+```
+
+Each worker started by `--num-gpus` runs one vLLM engine on its GPU, colocated
+the way GRPO's vLLM rollouts are. Instead of claiming rows one at a time, every
+engine takes a fixed share of the dataset and generates it in batches of 1024
+rows, which vLLM schedules in parallel. With `vllm_tensor_parallel_size: N`,
+each group of N workers shares one engine and one share, for models that do not
+fit on one GPU. Results are merged in the original row order, as before.
+
+The output is the same as with transformers: chat, flat, and tool-calling
+prompts are tokenized identically, VLM rows pass their images and sampled video
+frames to vLLM, `json_schema` and thinking use the same xgrammar constraint, and
+the confidence column is the geometric mean probability of the generated tokens.
+Sampling uses the recipe's `temperature`, `top_p`, and `max_new_tokens` with the
+model's `generation_config.json` defaults (`repetition_penalty`, `top_k`,
+`min_p`), as `generate()` does.
+
+S3 checkpoints are downloaded once per node. vLLM cannot load a PEFT/LoRA
+adapter as a model, so one worker per node merges the adapter into its base model
+and saves the merged weights to a temporary directory first. If one row is
+invalid, for example a prompt longer than `vllm_max_model_length`, vLLM rejects
+its batch; the batch is then retried row by row so only that row fails.
+
 ### Multimodal (VLM) Inference
 
 To run inference on a vision-language model fine-tuned with the `sft_vlm` algorithm, set **`image_columns`** in the recipe. Its presence switches inference into VLM mode: for each row, the image URL/path in those columns is fetched into a PIL image and fed to the model alongside the templated text prompt. See `recipes/inference/qwen2_5_vl_3b.yaml`.
@@ -296,6 +332,7 @@ persona,prompt,checkpoint,response,confidence
 ## 🐛 Troubleshooting
 
 ### Slow Inference
+- Set `use_vllm: true` to batch generation with vLLM (see [vLLM Inference](#vllm-inference))
 - Reduce `max_new_tokens` if not needed
 - Ensure model is loaded on GPU (not CPU)
 - Consider using smaller models for faster generation

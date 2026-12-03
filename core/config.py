@@ -274,8 +274,9 @@ class TrainingConfig:
     # GRPO/GSPO specific parameters (optional for other algorithms)
     num_generations: int = 8                    # Number of generations for GRPO/GSPO
     
-    # Shared GRPO/GSPO parameter
+    # Shared GRPO/GSPO parameters
     beta: float = 0.0                           # KL regularization coefficient
+    temperature: float = 1.0                    # Rollout sampling temperature; also scales logits for the policy log-probs
 
     # GSPO specific parameters (optional for other algorithms)
     # Reference: https://swift.readthedocs.io/en/v3.7/Instruction/GRPO/AdvancedResearch/GSPO.html
@@ -283,6 +284,26 @@ class TrainingConfig:
     epsilon_high: float = 4e-4                  # from paper section 5.1
     steps_per_generation: int = 4               # each batch of rollout data is partitioned into four minibatches for gradient updates
     importance_sampling_level: str = "sequence" # GSPO uses sequence-level importance sampling
+
+    # vLLM rollout generation for GRPO / grpo_vlm / GSPO (CUDA only; install the
+    # vllm extra). "colocate" runs a vLLM engine inside every training process,
+    # sharing its GPU. "server" sends rollouts to a separately launched
+    # `trl vllm-serve` and pushes the updated weights to it over NCCL.
+    use_vllm: bool = False
+    vllm_mode: Literal["colocate", "server"] = "colocate"
+    # colocate only: share of each GPU vLLM reserves for its weights and KV cache.
+    vllm_gpu_memory_utilization: float = 0.3
+    vllm_tensor_parallel_size: int = 1
+    # colocate only: vLLM context length. None uses the model's maximum; a value
+    # near data.max_length shrinks the KV cache vLLM must fit.
+    vllm_max_model_length: Optional[int] = None
+    # colocate only: offload vLLM weights and KV cache during the optimizer step.
+    vllm_enable_sleep_mode: bool = False
+    # server only: vllm_server_base_url, when set, overrides host and port.
+    vllm_server_base_url: Optional[str] = None
+    vllm_server_host: str = "0.0.0.0"
+    vllm_server_port: int = 8000
+    vllm_server_timeout: float = 240.0
     
     # Logging and inference
     logging_steps: int = 10
@@ -331,11 +352,45 @@ class TrainingConfig:
     resume_from_checkpoint: Optional[str] = None
     prediction_loss_only: bool = True
 
+    # Training engine. "trl" runs the TRL trainer classes; "native" runs the
+    # engine primitive loop (engine.cookbook). custom is native-only. The
+    # native engine supports single-device and torchrun DDP, not DeepSpeed.
+    backend: Literal["trl", "native"] = "trl"
+    # algorithm: custom -> "package.module:function" called as fn(config, logger).
+    entrypoint: Optional[str] = None
+    # Native engine: max padded tokens per forward pass (None = one pass per call).
+    micro_batch_tokens: Optional[int] = None
+
     def __post_init__(self):
         if self.eval_enabled is None:
             self.eval_enabled = self.early_stopping
         if self.early_stopping and not self.eval_enabled:
             raise ValueError("training.early_stopping requires eval_enabled: true")
+        if self.temperature <= 0:
+            raise ValueError(f"training.temperature must be > 0, got {self.temperature}")
+        if self.backend not in ("trl", "native"):
+            raise ValueError(f"training.backend must be 'trl' or 'native', got {self.backend!r}")
+        if self.entrypoint is not None:
+            module_name, separator, function_name = self.entrypoint.partition(":")
+            if not separator or not module_name or not function_name:
+                raise ValueError(
+                    "training.entrypoint must use 'package.module:function_name'"
+                )
+        if self.micro_batch_tokens is not None and self.micro_batch_tokens <= 0:
+            raise ValueError("training.micro_batch_tokens must be positive when set")
+        if self.vllm_mode not in ("colocate", "server"):
+            raise ValueError(
+                f"training.vllm_mode must be 'colocate' or 'server', got {self.vllm_mode!r}"
+            )
+        if not 0 < float(self.vllm_gpu_memory_utilization) <= 1:
+            raise ValueError(
+                "training.vllm_gpu_memory_utilization must be in (0, 1], "
+                f"got {self.vllm_gpu_memory_utilization}"
+            )
+        if self.vllm_tensor_parallel_size < 1:
+            raise ValueError("training.vllm_tensor_parallel_size must be at least 1")
+        if self.vllm_max_model_length is not None and self.vllm_max_model_length <= 0:
+            raise ValueError("training.vllm_max_model_length must be positive when set")
     
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
@@ -457,6 +512,11 @@ class S3Config:
     # On EKS pods we measured s5cmd ~1.25 GiB/s vs boto3 ~150 MiB/s for the
     # same workload (Qwen3-30B final/ dir, 90 GiB), so "auto" is a safe default.
     uploader: Literal["auto", "boto3", "s5cmd"] = "auto"
+
+    # Identifies the run in each checkpoint's upload manifest; --auto-resume
+    # restores only checkpoints with a matching one. Empty means a hash of the
+    # recipe, so a restart matches and a rerun with changes does not.
+    run_fingerprint: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
@@ -598,8 +658,22 @@ class InferenceConfig:
     json_schema_from_column: Optional[str] = None
     json_schema_infer_enums: bool = True  # False: inferred strings never become enums
 
+    # Generate with vLLM instead of transformers' generate() (CUDA only; install
+    # the vllm extra). Each rank runs one vLLM engine on its GPU and generates its
+    # whole shard in batches. The settings mirror training.vllm_*.
+    use_vllm: bool = False
+    # Share of each GPU vLLM reserves for its weights and KV cache.
+    vllm_gpu_memory_utilization: float = 0.9
+    # GPUs per vLLM engine; must divide --num-gpus. Each group of this many ranks
+    # shares one engine and one shard of the dataset.
+    vllm_tensor_parallel_size: int = 1
+    # Longest prompt plus completion vLLM accepts. None uses the model's maximum;
+    # a smaller value shrinks the KV cache vLLM must fit at startup.
+    vllm_max_model_length: Optional[int] = None
+
     def __post_init__(self):
         validate_structured_output_config(self)
+        self._validate_vllm()
         if self.tools_column and not self.messages_column:
             raise ValueError("inference.tools_column requires inference.messages_column")
         if self.messages_column:
@@ -686,6 +760,21 @@ class InferenceConfig:
             self.api_key is not None or self.api_key_env is not None
         )
 
+    def _validate_vllm(self):
+        if not 0 < float(self.vllm_gpu_memory_utilization) <= 1:
+            raise ValueError(
+                "inference.vllm_gpu_memory_utilization must be in (0, 1], "
+                f"got {self.vllm_gpu_memory_utilization}"
+            )
+        if self.vllm_tensor_parallel_size < 1:
+            raise ValueError("inference.vllm_tensor_parallel_size must be at least 1")
+        if self.vllm_max_model_length is not None and self.vllm_max_model_length <= 0:
+            raise ValueError("inference.vllm_max_model_length must be positive when set")
+        if self.use_vllm and self.model is not None and self.api_key is not None:
+            raise ValueError(
+                "inference.use_vllm runs local models; remove api_key or use_vllm"
+            )
+
     @property
     def split_mode(self) -> bool:
         """True when user_prompt is set, enabling system/user chat turns."""
@@ -762,8 +851,28 @@ class ExperimentConfig:
     local_reward_function: Optional[LocalRewardFunctionConfig] = None
 
     def __post_init__(self):
-        if self.data.messages_column and (self.training.algorithm or "").lower() != "sft":
+        algorithm = (self.training.algorithm or "").lower()
+        if self.data.messages_column and algorithm != "sft":
             raise ValueError("data.messages_column is supported only for text SFT")
+        if algorithm == "custom" and not self.training.entrypoint:
+            raise ValueError("training.algorithm=custom requires training.entrypoint")
+        native = algorithm == "custom" or self.training.backend == "native"
+        if self.training.backend == "native" and algorithm not in ("sft", "custom"):
+            raise ValueError(
+                f"training.backend=native supports sft and custom, not {algorithm!r}"
+            )
+        if native and self.training.deepspeed_config:
+            raise ValueError(
+                "The native engine (backend=native, custom) does not "
+                "support DeepSpeed; unset training.deepspeed_config (torchrun DDP is used)"
+            )
+        if self.training.use_vllm:
+            if algorithm not in ("grpo", "grpo_vlm", "gspo"):
+                raise ValueError(
+                    f"training.use_vllm supports grpo, grpo_vlm, and gspo, not {algorithm!r}"
+                )
+            if self.model.load_in_8bit:
+                raise ValueError("training.use_vllm does not support model.load_in_8bit")
     
     @classmethod
     def from_yaml(cls, config_path: str) -> 'ExperimentConfig':

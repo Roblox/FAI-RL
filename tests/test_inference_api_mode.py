@@ -488,6 +488,29 @@ def test_rows_that_fail_again_stay_errors_and_newest_shard_wins(
     assert (summary["successful_examples"], summary["failed_examples"]) == (2, 0)
 
 
+def test_resume_finishes_when_only_permanently_failing_rows_remain(
+    server, tmp_path, monkeypatch
+):
+    server.respond = _first_row_responds((400, {}, {"error": "prompt too long"}, 0))
+    config = _config(server, tmp_path, shard_rows=2)
+    _run(monkeypatch, config, _rows(2))
+
+    summary = _run(monkeypatch, config, _rows(2))
+
+    assert server.calls_per_prompt == {"question 0": 2, "question 1": 1}
+    assert [r["__status"] for r in _read_jsonl(config.output_file)] == ["error", "ok"]
+    assert (summary["successful_examples"], summary["failed_examples"]) == (1, 1)
+
+
+def test_resume_still_fails_fast_on_auth(server, tmp_path, monkeypatch):
+    config = _config(server, tmp_path, shard_rows=2)
+    _run(monkeypatch, config, _rows(2))
+    server.respond = lambda request, n: (401, {}, {"error": "denied"}, 0)
+
+    with pytest.raises(RuntimeError, match="authentication failed"):
+        _run(monkeypatch, config, _rows(4))
+
+
 def test_resume_refuses_shards_from_different_settings(server, tmp_path, monkeypatch):
     config = _config(server, tmp_path, shard_rows=2)
     _run(monkeypatch, config, _rows(2))

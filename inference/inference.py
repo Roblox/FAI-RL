@@ -1397,6 +1397,9 @@ def _run_api_inference(config, debug=False):
         f"(concurrency={config.api_concurrency})"
     )
     fail_fast_rows = min(len(pending), shard_rows or _API_FAIL_FAST_ROWS)
+    # Earlier answers prove the endpoint works, so resent rows that keep
+    # failing for their own reasons must not stop the run.
+    resumed_successes = counts.done > 0
     first_results = []  # (row, auth failure) of the first finished rows
     buffer = []  # finished rows not yet in a shard
     results = []  # every row when shard_rows is 0
@@ -1413,6 +1416,8 @@ def _run_api_inference(config, debug=False):
                 f"requests of the first shard to {config.api_endpoint}; check the API key "
                 "and auth header settings (api_key / api_key_env / api_auth_header)"
             )
+        if resumed_successes:
+            return
         raise RuntimeError(
             f"all {n} requests of the first shard to {config.api_endpoint} failed; "
             f"check model, api_endpoint and api_extra_body. First error: "

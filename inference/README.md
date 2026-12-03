@@ -277,7 +277,8 @@ more. A row the provider's content filter stopped (finish reason `content_filter
 `refusal`, `SAFETY`, `RECITATION`, ...) gets `__status: filtered`, no
 `messages_output_column` conversation, and is counted in `filtered_examples`. It exits
 non-zero on setup errors and when every request of the first shard (or the first 100
-requests without shards) fails, for example on a bad key or model id. The API key and header values are redacted (`***`) in
+requests without shards) fails, for example on a bad key or model id; on a resume whose
+shards already hold answers, only when they all fail with HTTP 401/403. The API key and header values are redacted (`***`) in
 the summary `config`, logs, error columns and logged overrides.
 
 API mode is single-process (use `api_concurrency`, not `--num-gpus`) and cannot be

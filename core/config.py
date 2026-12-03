@@ -551,7 +551,7 @@ class InferenceConfig:
 
     # Per-row API output columns.
     row_id_column: str = "__row_id"  # 0-based index of the input row
-    status_column: str = "__status"  # "ok", "truncated" or "error"
+    status_column: str = "__status"  # "ok", "truncated", "filtered" or "error"
     error_column: str = "__error"
     finish_reason_column: str = "__finish_reason"
     usage_columns: str = "__"  # Prefix of the prompt_tokens / completion_tokens columns
@@ -559,7 +559,8 @@ class InferenceConfig:
     # list in this column (the SFT trainer's data.messages_column format).
     messages_output_column: Optional[str] = None
     # API mode only. >0 flushes every N finished rows to shards/part-NNNNN.jsonl
-    # next to output_file (and S3) and resumes by skipping their row ids.
+    # next to output_file (and S3) and resumes by skipping their row ids
+    # ("error" rows are sent again).
     shard_rows: int = 0
     # API mode only. Progress JSON written after every shard; a bare file name
     # is placed next to output_file.

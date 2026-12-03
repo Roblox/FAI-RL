@@ -1196,8 +1196,24 @@ def _hit_token_limit(finish_reason):
     return isinstance(finish_reason, str) and finish_reason.lower() in _TOKEN_LIMIT_FINISH_REASONS
 
 
+# OpenAI "content_filter", Anthropic "refusal", Gemini SAFETY / RECITATION / ...
+_FILTERED_FINISH_REASONS = {
+    "content_filter", "refusal", "safety", "recitation", "blocklist",
+    "prohibited_content", "spii", "image_safety",
+}
+
+
+def _was_filtered(finish_reason):
+    return isinstance(finish_reason, str) and finish_reason.lower() in _FILTERED_FINISH_REASONS
+
+
 def _api_infer_row(client, config, example, row_id, debug=False):
-    """Run one row through the API; returns (result row, failed authentication)."""
+    """Run one row through the API; returns (result row, failed authentication).
+
+    The row's status is "ok", "truncated" (stopped at max_new_tokens),
+    "filtered" (stopped by the provider's content filter) or "error"; only
+    "ok" rows get a messages_output_column conversation.
+    """
     system_text, user_text = _api_row_prompt(config, example)
     completion, error, auth_failure = None, None, False
     try:
@@ -1207,17 +1223,21 @@ def _api_infer_row(client, config, example, row_id, debug=False):
     except Exception as e:  # noqa: BLE001 - one bad row must not stop the run
         error = client.redact(f"{type(e).__name__}: {e}")
 
-    truncated = bool(completion) and _hit_token_limit(completion.finish_reason)
-    if truncated:
+    status = "error" if not completion else "ok"
+    if completion and _hit_token_limit(completion.finish_reason):
+        status = "truncated"
         error = (
             f"stopped at max_new_tokens ({config.max_new_tokens}) before the answer finished; "
             "thinking models spend part of it on reasoning"
         )
+    elif completion and _was_filtered(completion.finish_reason):
+        status = "filtered"
+        error = f"stopped by the provider's content filter (finish_reason={completion.finish_reason})"
     row = {col: example.get(col, "") for col in config.dataset_columns}
     row[config.response_column] = completion.text if completion else None
     row[config.confidence_column] = None
     row[config.row_id_column] = row_id
-    row[config.status_column] = "error" if not completion else "truncated" if truncated else "ok"
+    row[config.status_column] = status
     row[config.error_column] = error
     row[config.finish_reason_column] = completion.finish_reason if completion else None
     row[f"{config.usage_columns}prompt_tokens"] = completion.prompt_tokens if completion else None
@@ -1227,7 +1247,7 @@ def _api_infer_row(client, config, example, row_id, debug=False):
     row[config.reasoning_column] = completion.reasoning if completion else None
     if config.messages_output_column:
         conversation = None
-        if completion and not truncated:
+        if status == "ok":
             conversation = [
                 *([{"role": "system", "content": system_text}] if system_text else []),
                 {"role": "user", "content": user_text},
@@ -1236,18 +1256,64 @@ def _api_infer_row(client, config, example, row_id, debug=False):
         row[config.messages_output_column] = conversation
 
     if error:
-        logger.warning(f"Row {row_id} {'truncated' if truncated else 'failed'}: {error}")
+        logger.warning(f"Row {row_id} {'failed' if status == 'error' else status}: {error}")
     elif debug:
         preview = completion.text[:200] + ("...[truncated]" if len(completion.text) > 200 else "")
         print(f"DEBUG - Row {row_id} response (truncated): {preview}")
     return row, auth_failure
 
 
+# Settings that shape each request; a resume with different values is refused.
+# max_rows is left out so a rerun can extend the run.
+_API_RUN_FIELDS = (
+    "model", "api_endpoint", "api_extra_body", "api_max_tokens_field", "max_new_tokens",
+    "temperature", "top_p", "system_prompt", "user_prompt", "choice_labels",
+    "dataset_name", "dataset_subset", "dataset_split", "dataset_columns",
+)
+
+
+def _api_run_record(config):
+    return result_shards.json_safe(
+        {name: getattr(config, name, None) for name in _API_RUN_FIELDS}
+    )
+
+
+def _check_resume_matches(config, shard_dir, has_shards):
+    """Refuse to resume shards written with other request settings."""
+    current = _api_run_record(config)
+    stored = result_shards.read_run_file(shard_dir)
+    if has_shards and stored is not None and stored != current:
+        changed = sorted(
+            name for name in set(stored) | set(current) if stored.get(name) != current.get(name)
+        )
+        raise ValueError(
+            f"{shard_dir} holds results from a run with different {', '.join(changed)}; "
+            "use a new output_file or delete the shards to start over"
+        )
+    if stored != current:
+        return result_shards.write_run_file(shard_dir, current)
+    return None
+
+
+def _check_resumed_row(config, data_split, row, shard_dir):
+    """A resumed row must still hold the dataset values of its row id."""
+    row_id = row[config.row_id_column]
+    example = data_split[row_id]
+    for col in config.dataset_columns:
+        expected = json.loads(result_shards.dumps_row({"v": example.get(col, "")}))["v"]
+        if row.get(col) != expected:
+            raise ValueError(
+                f"row {row_id} of the dataset no longer matches {shard_dir} (column {col!r}); "
+                "the dataset changed or was reordered. Use a new output_file or delete the shards"
+            )
+
+
 def _run_api_inference(config, debug=False):
     """Hosted-API inference: concurrent requests, retries, shards, resume, progress.
 
-    Exits normally when some rows fail (they carry status "error"); raises on
-    setup errors and when every request of the first shard fails authentication.
+    Exits normally when some rows fail (they carry status "error" and are sent
+    again on resume); raises on setup errors and when every request of the
+    first shard fails.
     """
     # Resolves api_key_env first so a missing key fails before any work.
     client = HostedApiClient(config)
@@ -1284,12 +1350,25 @@ def _run_api_inference(config, debug=False):
             copied = s3.download_missing_shards(shard_dir)
             if copied:
                 print(f"Downloaded {copied} existing shard(s) from S3")
+        run_file = _check_resume_matches(
+            config, shard_dir, bool(result_shards.shard_paths(shard_dir))
+        )
+        if run_file and s3 is not None:
+            s3.upload(run_file, f"{result_shards.SHARD_DIR}/{result_shards.RUN_FILE}")
+        retried = 0
         for row in result_shards.iter_shard_rows(shard_dir, row_id_col, total):
+            if row.get(status_col) == "error":
+                retried += 1
+                continue
+            _check_resumed_row(config, data_split, row, shard_dir)
             done_ids.add(row[row_id_col])
             counts.add(row, status_col, usage_prefix)
         next_part = result_shards.next_shard_index(shard_dir)
-        if done_ids:
-            print(f"Resuming: {len(done_ids)}/{total} rows already finished in {shard_dir}")
+        if done_ids or retried:
+            print(
+                f"Resuming: {len(done_ids)}/{total} rows already finished in {shard_dir}; "
+                f"sending {retried} failed row(s) again"
+            )
 
     def publish_progress(state):
         if not progress_file:
@@ -1318,19 +1397,27 @@ def _run_api_inference(config, debug=False):
         f"(concurrency={config.api_concurrency})"
     )
     fail_fast_rows = min(len(pending), shard_rows or _API_FAIL_FAST_ROWS)
-    first_results = []  # auth-failure flags of the first finished rows
+    first_results = []  # (row, auth failure) of the first finished rows
     buffer = []  # finished rows not yet in a shard
     results = []  # every row when shard_rows is 0
 
     def check_fail_fast(force=False):
         if fail_fast_rows == 0 or len(first_results) < (1 if force else fail_fast_rows):
             return
-        if all(first_results):
+        if not all(row[status_col] == "error" for row, _ in first_results):
+            return
+        n = len(first_results)
+        if all(auth_failure for _, auth_failure in first_results):
             raise RuntimeError(
-                f"API authentication failed (HTTP 401/403) for all {len(first_results)} "
+                f"API authentication failed (HTTP 401/403) for all {n} "
                 f"requests of the first shard to {config.api_endpoint}; check the API key "
                 "and auth header settings (api_key / api_key_env / api_auth_header)"
             )
+        raise RuntimeError(
+            f"all {n} requests of the first shard to {config.api_endpoint} failed; "
+            f"check model, api_endpoint and api_extra_body. First error: "
+            f"{first_results[0][0][config.error_column]}"
+        )
 
     pool = ThreadPoolExecutor(max_workers=config.api_concurrency)
     try:
@@ -1355,7 +1442,7 @@ def _run_api_inference(config, debug=False):
                 row, auth_failure = future.result()
                 new_rows += 1
                 if len(first_results) < fail_fast_rows:
-                    first_results.append(auth_failure)
+                    first_results.append((row, auth_failure))
                     check_fail_fast()
                 counts.add(row, status_col, usage_prefix)
                 if shard_rows:
@@ -1405,6 +1492,7 @@ def _run_api_inference(config, debug=False):
         'total_expected_results': total,
         'successful_examples': counts.ok,
         'truncated_examples': counts.truncated,
+        'filtered_examples': counts.filtered,
         'failed_examples': counts.error,
         'prompt_tokens': counts.prompt_tokens,
         'completion_tokens': counts.completion_tokens,

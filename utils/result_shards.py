@@ -2,7 +2,10 @@
 
 Shards are ``shards/part-NNNNN.jsonl`` next to ``output_file``; each holds
 finished rows sorted by row id. A restarted run reads them (after pulling any
-missing ones from S3) and skips their row ids.
+missing ones from S3) and skips their row ids, except rows with status
+"error", which are sent again. When a row id appears in several shards the
+newest shard wins. ``shards/run.json`` records the settings that shaped the
+requests so a resume with different ones is refused.
 """
 
 import csv
@@ -17,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 SHARD_DIR = "shards"
+RUN_FILE = "run.json"
 _SHARD_NAME = re.compile(r"^part-(\d+)\.jsonl$")
 
 
@@ -117,6 +121,7 @@ class RowCounts:
     done: int = 0
     ok: int = 0
     truncated: int = 0
+    filtered: int = 0
     error: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -124,10 +129,8 @@ class RowCounts:
     def add(self, row: Dict[str, Any], status_column: str, usage_prefix: str) -> None:
         self.done += 1
         status = row.get(status_column)
-        if status == "ok":
-            self.ok += 1
-        elif status == "truncated":
-            self.truncated += 1
+        if status in ("ok", "truncated", "filtered"):
+            setattr(self, status, getattr(self, status) + 1)
         else:
             self.error += 1
         for name in ("prompt_tokens", "completion_tokens"):
@@ -136,7 +139,10 @@ class RowCounts:
                 setattr(self, name, getattr(self, name) + value)
 
     def describe(self) -> str:
-        return f"{self.ok} ok, {self.truncated} truncated, {self.error} error"
+        return (
+            f"{self.ok} ok, {self.truncated} truncated, {self.filtered} filtered, "
+            f"{self.error} error"
+        )
 
 
 def progress_record(total: int, counts: RowCounts, state: str) -> Dict[str, Any]:
@@ -145,6 +151,7 @@ def progress_record(total: int, counts: RowCounts, state: str) -> Dict[str, Any]
         "done": counts.done,
         "ok": counts.ok,
         "truncated": counts.truncated,
+        "filtered": counts.filtered,
         "error": counts.error,
         "prompt_tokens": counts.prompt_tokens,
         "completion_tokens": counts.completion_tokens,
@@ -195,14 +202,15 @@ class S3Target:
         )
 
     def download_missing_shards(self, local_dir: str) -> int:
-        """Copy shards present in S3 but not locally; returns how many."""
+        """Copy shards (and run.json) present in S3 but not locally; returns the shard count."""
         from utils.s3_utils import download_file_from_s3, list_s3_keys
 
         shard_prefix = self.key(f"{SHARD_DIR}/")
         copied = 0
         for key in list_s3_keys(self.bucket, shard_prefix, self.region, self.endpoint_url):
             name = key[len(shard_prefix):]
-            if not _SHARD_NAME.match(name):
+            is_shard = bool(_SHARD_NAME.match(name))
+            if not is_shard and name != RUN_FILE:
                 continue
             local_path = os.path.join(local_dir, name)
             if os.path.exists(local_path):
@@ -212,7 +220,7 @@ class S3Target:
                 f"s3://{self.bucket}/{key}", region=self.region, endpoint_url=self.endpoint_url
             )
             shutil.move(tmp, local_path)
-            copied += 1
+            copied += is_shard
         return copied
 
 
@@ -238,7 +246,7 @@ def shard_name(index: int) -> str:
     return f"part-{index:05d}.jsonl"
 
 
-def _iter_shard(path: str, row_id_column: str) -> Iterator[tuple]:
+def _iter_shard(path: str, row_id_column: str, order: int) -> Iterator[tuple]:
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -250,18 +258,43 @@ def _iter_shard(path: str, row_id_column: str) -> Iterator[tuple]:
                 continue
             row_id = row.get(row_id_column) if isinstance(row, dict) else None
             if isinstance(row_id, int) and not isinstance(row_id, bool):
-                yield row_id, row
+                yield row_id, order, row
 
 
 def iter_shard_rows(directory: str, row_id_column: str, total: int) -> Iterator[Dict[str, Any]]:
-    """Rows from every shard ordered by row id, one per id within [0, total)."""
-    streams = [_iter_shard(path, row_id_column) for path in shard_paths(directory)]
+    """Rows from every shard ordered by row id, one per id within [0, total).
+
+    A row id written to several shards (an error row sent again on resume)
+    yields the copy from the newest shard.
+    """
+    paths = shard_paths(directory)
+    streams = [
+        _iter_shard(path, row_id_column, -order) for order, path in enumerate(paths)
+    ]
     last_id = None
-    for row_id, row in heapq.merge(*streams, key=lambda item: item[0]):
+    for row_id, _order, row in heapq.merge(*streams, key=lambda item: item[:2]):
         if row_id == last_id or not 0 <= row_id < total:
             continue
         last_id = row_id
         yield row
+
+
+def run_file_path(directory: str) -> str:
+    return os.path.join(directory, RUN_FILE)
+
+
+def read_run_file(directory: str) -> Optional[Dict[str, Any]]:
+    path = run_file_path(directory)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_run_file(directory: str, record: Dict[str, Any]) -> str:
+    path = run_file_path(directory)
+    write_text_atomic(path, json.dumps(json_safe(record), indent=2, ensure_ascii=False))
+    return path
 
 
 def write_shard(directory: str, index: int, rows: List[Dict[str, Any]], row_id_column: str) -> str:

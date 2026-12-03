@@ -6,7 +6,8 @@
 #   export GATEWAY_API_KEY=...
 #   fai-rl-inference --recipe recipes/inference/openai_compatible_distill.yaml
 #
-# Rerunning with the same output_file (or S3 prefix) resumes from shards/.
+# Rerunning with the same output_file (or S3 prefix) resumes from shards/ and
+# sends failed rows again.
 
 inference:
   model: "<GATEWAY_MODEL_ID>"     # e.g. a model id served by the gateway

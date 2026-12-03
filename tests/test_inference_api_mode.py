@@ -273,20 +273,27 @@ def test_400_is_a_row_error_without_retry(server, tmp_path, monkeypatch, no_slee
     assert (summary["successful_examples"], summary["failed_examples"]) == (2, 1)
 
 
-def test_exhausted_retries_mark_row_error(server, tmp_path, monkeypatch, no_sleep):
-    server.respond = lambda request, n: (500, {}, {"error": "boom"}, 0)
-    _run(monkeypatch, _config(server, tmp_path, api_max_retries=2), _rows(1))
+def _first_row_responds(response):
+    """Answer question 0 with ``response`` and every other row normally."""
+    return lambda request, n: (
+        response if _user(request) == "question 0" else (200, {}, _completion("ok"), 0)
+    )
 
-    [row] = _read_jsonl(tmp_path / "out" / "results.jsonl")
+
+def test_exhausted_retries_mark_row_error(server, tmp_path, monkeypatch, no_sleep):
+    server.respond = _first_row_responds((500, {}, {"error": "boom"}, 0))
+    _run(monkeypatch, _config(server, tmp_path, api_max_retries=2), _rows(2))
+
+    row, _ = _read_jsonl(tmp_path / "out" / "results.jsonl")
     assert row["__status"] == "error" and "HTTP 500" in row["__error"]
-    assert len(server.requests) == 3
+    assert server.calls_per_prompt["question 0"] == 3
 
 
 def test_empty_content_is_an_error_not_a_silent_success(server, tmp_path, monkeypatch):
-    server.respond = lambda request, n: (200, {}, _completion(None, finish_reason="length"), 0)
-    _run(monkeypatch, _config(server, tmp_path), _rows(1))
+    server.respond = _first_row_responds((200, {}, _completion(None, finish_reason="length"), 0))
+    _run(monkeypatch, _config(server, tmp_path), _rows(2))
 
-    [row] = _read_jsonl(tmp_path / "out" / "results.jsonl")
+    row, _ = _read_jsonl(tmp_path / "out" / "results.jsonl")
     assert row["__status"] == "error"
     assert "empty response content" in row["__error"]
 
@@ -412,10 +419,10 @@ def test_messages_output_column_and_metadata_columns(server, tmp_path, monkeypat
 
 
 def test_error_rows_have_no_messages(server, tmp_path, monkeypatch):
-    server.respond = lambda request, n: (400, {}, {}, 0)
-    _run(monkeypatch, _config(server, tmp_path, messages_output_column="__messages"), _rows(1))
-    [row] = _read_jsonl(tmp_path / "out" / "results.jsonl")
-    assert row["__messages"] is None
+    server.respond = _first_row_responds((400, {}, {}, 0))
+    _run(monkeypatch, _config(server, tmp_path, messages_output_column="__messages"), _rows(2))
+    row, _ = _read_jsonl(tmp_path / "out" / "results.jsonl")
+    assert row["__status"] == "error" and row["__messages"] is None
 
 
 def test_shards_progress_and_summary(server, tmp_path, monkeypatch):
@@ -426,14 +433,14 @@ def test_shards_progress_and_summary(server, tmp_path, monkeypatch):
 
     out = tmp_path / "out"
     assert sorted(p.name for p in (out / "shards").iterdir()) == [
-        "part-00000.jsonl", "part-00001.jsonl", "part-00002.jsonl",
+        "part-00000.jsonl", "part-00001.jsonl", "part-00002.jsonl", "run.json",
     ]
     assert [r["__row_id"] for r in _read_jsonl(out / "results.jsonl")] == [0, 1, 2, 3, 4]
     progress = json.loads((out / "progress.json").read_text())
     updated_at = progress.pop("updated_at")
     assert updated_at.endswith("Z")
     assert progress == {
-        "total": 5, "done": 5, "ok": 5, "truncated": 0, "error": 0,
+        "total": 5, "done": 5, "ok": 5, "truncated": 0, "filtered": 0, "error": 0,
         "prompt_tokens": 35, "completion_tokens": 15, "state": "completed",
     }
     assert json.loads((out / "results_summary.json").read_text()) == summary
@@ -441,7 +448,7 @@ def test_shards_progress_and_summary(server, tmp_path, monkeypatch):
     assert summary["prompt_tokens"] == 35
 
 
-def test_resume_skips_rows_present_in_shards(server, tmp_path, monkeypatch):
+def test_resume_skips_finished_rows_and_resends_errors(server, tmp_path, monkeypatch):
     config = _config(server, tmp_path, shard_rows=2)
     shard_dir = result_shards.shard_dir(config.output_file)
     done = [
@@ -452,12 +459,91 @@ def test_resume_skips_rows_present_in_shards(server, tmp_path, monkeypatch):
 
     summary = _run(monkeypatch, config, _rows(5))
 
-    assert sorted(server.calls_per_prompt) == ["question 0", "question 2", "question 4"]
+    assert sorted(server.calls_per_prompt) == [
+        "question 0", "question 2", "question 3", "question 4",
+    ]
     rows = _read_jsonl(config.output_file)
     assert [r["__row_id"] for r in rows] == [0, 1, 2, 3, 4]
     assert rows[1]["response"] == "old"
-    assert (summary["successful_examples"], summary["failed_examples"]) == (4, 1)
+    assert (rows[3]["__status"], rows[3]["response"]) == ("ok", "question 3")
+    assert (summary["successful_examples"], summary["failed_examples"]) == (5, 0)
     assert (Path(shard_dir) / "part-00001.jsonl").exists()
+
+
+def test_rows_that_fail_again_stay_errors_and_newest_shard_wins(
+    server, tmp_path, monkeypatch, no_sleep
+):
+    server.respond = _first_row_responds((500, {}, {"error": "down"}, 0))
+    config = _config(server, tmp_path, shard_rows=2, api_max_retries=0)
+    _run(monkeypatch, config, _rows(2))
+    server.respond = lambda request, n: (200, {}, _completion("recovered"), 0)
+
+    summary = _run(monkeypatch, config, _rows(2))
+
+    assert server.calls_per_prompt == {"question 0": 2, "question 1": 1}
+    rows = _read_jsonl(config.output_file)
+    assert [(r["__status"], r["response"]) for r in rows] == [
+        ("ok", "recovered"), ("ok", "ok"),
+    ]
+    assert (summary["successful_examples"], summary["failed_examples"]) == (2, 0)
+
+
+def test_resume_refuses_shards_from_different_settings(server, tmp_path, monkeypatch):
+    config = _config(server, tmp_path, shard_rows=2)
+    _run(monkeypatch, config, _rows(2))
+
+    changed = _config(server, tmp_path, shard_rows=2, user_prompt="Answer: {q}")
+    with pytest.raises(ValueError, match="different user_prompt"):
+        _run(monkeypatch, changed, _rows(2))
+
+
+def test_resume_refuses_reordered_dataset(server, tmp_path, monkeypatch):
+    config = _config(server, tmp_path, shard_rows=2)
+    _run(monkeypatch, config, _rows(2))
+
+    with pytest.raises(ValueError, match="row 0 of the dataset no longer matches"):
+        _run(monkeypatch, config, list(reversed(_rows(2))))
+
+
+def test_resume_allows_raising_max_rows(server, tmp_path, monkeypatch):
+    _run(monkeypatch, _config(server, tmp_path, shard_rows=2, max_rows=2), _rows(4))
+    summary = _run(monkeypatch, _config(server, tmp_path, shard_rows=2, max_rows=4), _rows(4))
+
+    assert summary["successful_examples"] == 4
+    assert all(n == 1 for n in server.calls_per_prompt.values())
+
+
+def test_fail_fast_when_every_request_of_first_shard_fails(
+    server, tmp_path, monkeypatch, no_sleep
+):
+    server.respond = lambda request, n: (404, {}, {"error": "model not found"}, 0)
+    config = _config(server, tmp_path, shard_rows=4, api_concurrency=2)
+    with pytest.raises(RuntimeError, match="all 4 requests .* failed.*model not found"):
+        _run(monkeypatch, config, _rows(20))
+
+    assert len(server.requests) < 20
+    assert result_shards.shard_paths(result_shards.shard_dir(config.output_file)) == []
+
+
+@pytest.mark.parametrize("finish_reason", ["content_filter", "refusal", "SAFETY", "RECITATION"])
+def test_content_filtered_answer_is_not_training_data(
+    server, tmp_path, monkeypatch, finish_reason
+):
+    server.respond = _first_row_responds(
+        (200, {}, _completion("I can't help", finish_reason=finish_reason), 0)
+    )
+    config = _config(server, tmp_path, messages_output_column="__messages", shard_rows=2)
+    summary = _run(monkeypatch, config, _rows(2))
+
+    filtered, ok = _read_jsonl(config.output_file)
+    assert filtered["__status"] == "filtered" and filtered["__messages"] is None
+    assert "content filter" in filtered["__error"]
+    assert ok["__status"] == "ok" and ok["__messages"] is not None
+    assert (summary["successful_examples"], summary["filtered_examples"]) == (1, 1)
+
+    sent = len(server.requests)
+    _run(monkeypatch, config, _rows(2))
+    assert len(server.requests) == sent
 
 
 def test_s3_resume_and_uploads(server, tmp_path, monkeypatch):
@@ -494,6 +580,7 @@ def test_s3_resume_and_uploads(server, tmp_path, monkeypatch):
     assert list(server.calls_per_prompt) == ["question 1"]
     keys = [key for _, key, _ in uploads]
     assert "runs/d1/shards/part-00001.jsonl" in keys
+    assert "runs/d1/shards/run.json" in keys
     assert keys[-3:] == [
         "runs/d1/results.jsonl", "runs/d1/results_summary.json", "runs/d1/progress.json",
     ]

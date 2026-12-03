@@ -258,13 +258,13 @@ API fields (under `inference:`, all optional):
 | `api_requests_per_minute` | `null` | Client-side request rate cap. |
 | `api_max_tokens_field` | `max_tokens` | Request field for `max_new_tokens` (`max_tokens` or `max_completion_tokens`). |
 | `temperature` / `top_p` | `1.0` / `0.9` | `null` omits the field from the request. |
-| `messages_output_column` | `null` | Write the system/user/assistant conversation as a JSON list per ok row (`null` on error and truncated rows), ready for SFT `data.messages_column`. |
-| `shard_rows` | `0` | `>0` writes every N finished rows to `shards/part-NNNNN.jsonl` next to `output_file` (and to `s3://{s3_bucket}/{s3_prefix}/shards/` with `s3_upload_results`). A rerun reads existing shards (local, then missing ones from S3) and skips their row ids. |
+| `messages_output_column` | `null` | Write the system/user/assistant conversation as a JSON list per ok row (`null` on error, truncated and filtered rows), ready for SFT `data.messages_column`. |
+| `shard_rows` | `0` | `>0` writes every N finished rows to `shards/part-NNNNN.jsonl` next to `output_file` (and to `s3://{s3_bucket}/{s3_prefix}/shards/` with `s3_upload_results`). A rerun reads existing shards (local, then missing ones from S3), skips their `ok` / `truncated` / `filtered` row ids and sends `error` rows again. `shards/run.json` records the model, endpoint, prompts, generation settings and dataset; a rerun with different values, or whose dataset rows no longer match the shards, stops with an error (use a new `output_file` or delete `shards/`). |
 | `max_rows` | `null` | Only the first N rows of the selected split are processed (local and API inference). `progress.json` `total` is `min(N, rows)`; shard rows beyond the cap are ignored on resume. |
-| `progress_file` | `null` | Progress JSON written (and uploaded) after every shard: `total, done, ok, truncated, error, prompt_tokens, completion_tokens, updated_at, state` (`running` / `completed`). A bare file name goes next to `output_file`. |
+| `progress_file` | `null` | Progress JSON written (and uploaded) after every shard: `total, done, ok, truncated, filtered, error, prompt_tokens, completion_tokens, updated_at, state` (`running` / `completed`). A bare file name goes next to `output_file`. |
 
 Each API row also gets these columns (names configurable): `__row_id` (0-based input
-row, `row_id_column`), `__status` (`ok` / `truncated` / `error`, `status_column`), `__error`
+row, `row_id_column`), `__status` (`ok` / `truncated` / `filtered` / `error`, `status_column`), `__error`
 (`error_column`), `__finish_reason` (`finish_reason_column`), `__prompt_tokens` and
 `__completion_tokens` (prefix `usage_columns`), and `__reasoning` (`reasoning_content`
 when returned, `reasoning_column`). Failed rows are kept with `__status: error`; the run
@@ -273,9 +273,11 @@ at `max_new_tokens` (finish reason `length`, `max_tokens` or `MAX_TOKENS`) gets
 `__status: truncated`: it keeps the partial `__response`, its `messages_output_column` is
 `null` so SFT skips it, and `truncated_examples` and progress `truncated` count it. Thinking
 models (Gemini 3.x) spend part of `max_new_tokens` on hidden reasoning, so give them 2048 or
-more. It exits non-zero on setup
-errors and when every request of the first shard (or the first 100 requests without
-shards) fails with HTTP 401/403. The API key and header values are redacted (`***`) in
+more. A row the provider's content filter stopped (finish reason `content_filter`,
+`refusal`, `SAFETY`, `RECITATION`, ...) gets `__status: filtered`, no
+`messages_output_column` conversation, and is counted in `filtered_examples`. It exits
+non-zero on setup errors and when every request of the first shard (or the first 100
+requests without shards) fails, for example on a bad key or model id. The API key and header values are redacted (`***`) in
 the summary `config`, logs, error columns and logged overrides.
 
 API mode is single-process (use `api_concurrency`, not `--num-gpus`) and cannot be

@@ -120,6 +120,44 @@ def test_setup_model_loads_processor_from_peft_base_not_adapter_dir(tmp_path, mo
     assert captured["processor_name"] == "google/gemma-4-31B-it"
 
 
+def test_setup_model_passes_trust_remote_code_to_processor(monkeypatch):
+    """Qwen4's processor/tokenizer only load as repo code (auto_map)."""
+    import logging
+
+    captured = {}
+
+    def fake_from_pretrained(name, *args, **kwargs):
+        captured["kwargs"] = kwargs
+        tokenizer = SimpleNamespace(pad_token="pad", eos_token="eos")
+        return SimpleNamespace(tokenizer=tokenizer)
+
+    monkeypatch.setattr(
+        "trainers.sft_vlm_trainer.AutoProcessor.from_pretrained", fake_from_pretrained
+    )
+
+    trainer = object.__new__(SFTVLMTrainer)
+    trainer.logger = logging.getLogger("test_trust_remote_code")
+    trainer.config = SimpleNamespace(
+        model=SimpleNamespace(
+            base_model_name="Qwen/Qwen4-35B-A3B",
+            trust_remote_code=True,
+            freeze_vision_tower=True,
+            use_lora=False,
+        ),
+        data=SimpleNamespace(datasets=[]),
+    )
+    trainer.create_quantization_config = lambda: None
+    trainer.prepare_model_kwargs = lambda _q: {}
+    trainer.load_base_model_for_training = lambda _kwargs: SimpleNamespace()
+    trainer.prepare_model_for_modalities = lambda model, **kwargs: model
+    trainer.apply_lora_to_model = lambda model, *args, **kwargs: model
+    trainer.disable_cache_for_gradient_checkpointing = lambda _model: None
+
+    trainer.setup_model()
+
+    assert captured["kwargs"] == {"trust_remote_code": True}
+
+
 def test_hub_cache_warm_follows_peft_base_model(tmp_path):
     adapter_dir = tmp_path / "checkpoint-614"
     adapter_dir.mkdir()

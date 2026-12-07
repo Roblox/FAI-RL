@@ -34,6 +34,12 @@ class ModelConfig:
 
     ignore_mismatched_sizes: bool = False
 
+    # Run custom Python code shipped in the model repo (auto_map in its
+    # config/tokenizer/processor files). Required by checkpoints whose
+    # tokenizer or processor has no native transformers class, such as
+    # Qwen4's tiktoken-based Qwen4Tokenizer.
+    trust_remote_code: bool = False
+
     # LoRA configuration
     use_lora: bool = False
     lora_r: int = 8
@@ -71,6 +77,7 @@ class ModelConfig:
             "s3_region": self.s3_region,
             "s3_endpoint_url": self.s3_endpoint_url,
             "ignore_mismatched_sizes": self.ignore_mismatched_sizes,
+            "trust_remote_code": self.trust_remote_code,
             "use_lora": self.use_lora,
             "lora_r": self.lora_r,
             "lora_alpha": self.lora_alpha,

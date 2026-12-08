@@ -10,7 +10,11 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from utils.config_validation import validate_api_config, validate_structured_output_config
+from utils.config_validation import (
+    validate_api_config,
+    validate_structured_output_config,
+    validate_video_sampling,
+)
 
 
 @dataclass
@@ -211,6 +215,12 @@ class DataConfig:
             )
         if self.tools_column and not self.messages_column:
             raise ValueError("data.tools_column requires data.messages_column")
+        validate_video_sampling(
+            "data",
+            any(ds.video_columns for ds in self.datasets),
+            self.video_num_frames,
+            self.video_fps,
+        )
 
     @property
     def split_mode(self) -> bool:
@@ -647,6 +657,9 @@ class InferenceConfig:
     def __post_init__(self):
         validate_structured_output_config(self)
         self._validate_vllm()
+        validate_video_sampling(
+            "inference", bool(self.video_columns), self.video_num_frames, self.video_fps
+        )
         if self.tools_column and not self.messages_column:
             raise ValueError("inference.tools_column requires inference.messages_column")
         if self.messages_column:

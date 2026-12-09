@@ -546,6 +546,9 @@ class InferenceConfig:
     # model_paths: List of checkpoint paths for batch inference
     model_paths: Optional[List[str]] = None
     model: Optional[str] = None
+    # Run custom Python code shipped in the model repo, as model.trust_remote_code
+    # does for training. Required to load Qwen4's processor and tokenizer.
+    trust_remote_code: bool = False
     
     # API configuration
     api_endpoint: Optional[str] = None

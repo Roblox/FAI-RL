@@ -1,3 +1,4 @@
+import io
 import sys
 from pathlib import Path
 
@@ -35,3 +36,26 @@ def test_collect_media_sources_flattens_lists_and_preserves_order():
         "s3://bucket/two.jpg",
         "s3://bucket/three.jpg",
     ]
+
+
+def test_collect_media_sources_keeps_embedded_images_as_they_are():
+    embedded = {"bytes": b"RIFF\x00\x00WEBP", "path": None}
+    raw = b"\x89PNG\r\n"
+
+    assert collect_media_sources([embedded, [raw]]) == [embedded, raw]
+
+
+def test_a_row_with_an_embedded_image_struct_yields_its_image():
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from inference.inference import fetch_example_images
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 3), "red").save(buf, format="WEBP")
+    config = SimpleNamespace(image_columns=["image_0"], max_image_pixels=None)
+
+    images = fetch_example_images(config, {"image_0": {"bytes": buf.getvalue(), "path": None}})
+
+    assert [img.size for img in images] == [(4, 3)]

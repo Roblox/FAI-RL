@@ -705,7 +705,9 @@ def _build_model_load_kwargs():
         # Data-parallel inference runs one full replica per GPU. Do not use
         # device_map="auto" here: every rank can see all GPUs and would otherwise
         # compete for GPU 0 or shard a replica across devices owned by other ranks.
-        device_map = {"": local_rank} if world_size > 1 else "auto"
+        # A torch.device, not the bare index: Qwen4 failed to load on a rank
+        # other than 0 with "'int' object has no attribute 'type'".
+        device_map = {"": torch.device("cuda", local_rank)} if world_size > 1 else "auto"
     else:
         device_map = {"": "cpu"}
     print(f"Running on {device_type.upper()} with dtype: {optimal_dtype}")
@@ -2185,9 +2187,8 @@ def main():
         
     except Exception as e:
         print(f"Rank {rank} inference failed with error: {str(e)}")
-        if args.debug:
-            import traceback
-            traceback.print_exc()
+        import traceback
+        traceback.print_exc()
         raise
     finally:
         if torch.distributed.is_available() and torch.distributed.is_initialized():

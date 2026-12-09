@@ -83,7 +83,30 @@ def test_distributed_model_replica_is_pinned_to_local_rank(monkeypatch):
 
     kwargs = inference_module._build_model_load_kwargs()
 
-    assert kwargs["device_map"] == {"": 2}
+    assert kwargs["device_map"] == {"": torch.device("cuda", 2)}
+
+
+def test_a_failed_rank_prints_its_traceback_without_debug(monkeypatch, capsys):
+    def fail(_config, debug=False):
+        raise AttributeError("'int' object has no attribute 'type'")
+
+    monkeypatch.setattr(
+        inference_module,
+        "parse_args",
+        lambda: SimpleNamespace(num_gpus=1, nohup=False, debug=False),
+    )
+    monkeypatch.setattr(inference_module, "is_distributed_launch", lambda: True)
+    monkeypatch.setattr(inference_module, "_initialize_distributed_inference", lambda: (1, 1, 2))
+    monkeypatch.setattr(inference_module, "load_inference_recipe_with_overrides", lambda _args: SimpleNamespace())
+    monkeypatch.setattr(inference_module, "_uses_api", lambda _config: False)
+    monkeypatch.setattr(inference_module, "run_inference", fail)
+
+    with pytest.raises(AttributeError):
+        inference_module.main()
+
+    err = capsys.readouterr().err
+    assert "Traceback" in err
+    assert "in fail" in err
 
 
 def test_distributed_process_group_uses_one_hour_timeout(monkeypatch):

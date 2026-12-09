@@ -68,6 +68,8 @@ def engine_kwargs(model: str, config, rank: int, world_size: int) -> Dict[str, A
         # optional whitespace.
         "structured_outputs_config": {"backend": "xgrammar", "disable_any_whitespace": True},
     }
+    if getattr(config, "trust_remote_code", False):
+        kwargs["trust_remote_code"] = True
     if world_size > 1:
         # Join the torchrun / Ray Train process group, as TRL's colocated GRPO
         # rollouts do: each tensor-parallel group is one engine, and the groups

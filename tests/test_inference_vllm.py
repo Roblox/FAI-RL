@@ -346,7 +346,7 @@ def vllm_run(monkeypatch, tmp_path, tiny_lm):
         or "model-dir",
     )
     monkeypatch.setattr(
-        inference_module, "_load_prompt_renderer", lambda _source, _is_vlm: tokenizer
+        inference_module, "_load_prompt_renderer", lambda _config, _source, _is_vlm: tokenizer
     )
     monkeypatch.setattr(vllm_module, "VllmGenerator", _FakeGenerator)
     monkeypatch.setattr(

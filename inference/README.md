@@ -108,6 +108,8 @@ For multiple images per row, list more than one column (e.g. `image_columns: ["i
 
 VLM mode loads the model as `AutoModelForImageTextToText` + `AutoProcessor`, automatically detects and merges PEFT/LoRA adapters, and supports the same multi-checkpoint, CSV-output, and S3-upload workflow as text models. It is **local-model only** — API endpoints are not supported for VLMs.
 
+Models whose processor or tokenizer ships as repo code (an `auto_map` in its config files), such as Qwen4, need `trust_remote_code: true` under `inference:`, the inference counterpart of `model.trust_remote_code` in training. It applies to every processor, tokenizer, and model load, and to the vLLM engine.
+
 ### Chat (Split) Mode
 
 By default, `system_prompt` is a single **flat** template that becomes the entire prompt fed to the model. Setting **`user_prompt`** switches inference into **chat mode**, structuring each row as proper conversation turns instead:

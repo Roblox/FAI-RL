@@ -720,13 +720,19 @@ def _build_model_load_kwargs():
     return model_load_kwargs
 
 
+def _remote_code_kwargs(config) -> Dict[str, Any]:
+    """from_pretrained kwargs that let a model repo's own code load (inference.trust_remote_code)."""
+    return {"trust_remote_code": True} if getattr(config, "trust_remote_code", False) else {}
+
+
 def load_model_and_tokenizer(config):
     """Load model and tokenizer based on config."""
     import shutil
 
     model_identifier, is_local, _s3_tmp_dir = _resolve_model_identifier(config)
 
-    model_load_kwargs = _build_model_load_kwargs()
+    remote_code = _remote_code_kwargs(config)
+    model_load_kwargs = {**_build_model_load_kwargs(), **remote_code}
 
     print(f"Loading model from: {model_identifier}")
 
@@ -748,7 +754,7 @@ def load_model_and_tokenizer(config):
         # Load tokenizer from base model instead of checkpoint to avoid conversion issues
         print("Loading tokenizer from base model...")
         try:
-            tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+            tokenizer = AutoTokenizer.from_pretrained(base_model_name, **remote_code)
         except Exception as e:
             print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
             tokenizer = AutoTokenizer.from_pretrained(
@@ -786,7 +792,7 @@ def load_model_and_tokenizer(config):
         
         # Load tokenizer
         try:
-            tokenizer = AutoTokenizer.from_pretrained(model_identifier)
+            tokenizer = AutoTokenizer.from_pretrained(model_identifier, **remote_code)
         except Exception as e:
             print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
             tokenizer = AutoTokenizer.from_pretrained(
@@ -920,7 +926,8 @@ def load_vlm_model_and_processor(config):
 
     model_identifier, is_local, _s3_tmp_dir = _resolve_model_identifier(config)
 
-    model_load_kwargs = _build_model_load_kwargs()
+    remote_code = _remote_code_kwargs(config)
+    model_load_kwargs = {**_build_model_load_kwargs(), **remote_code}
 
     print(f"Loading VLM from: {model_identifier}")
 
@@ -938,9 +945,9 @@ def load_vlm_model_and_processor(config):
         # The trainer saves the processor alongside the adapter; prefer that so
         # any processor tweaks are preserved, falling back to the base model.
         try:
-            processor = AutoProcessor.from_pretrained(model_identifier)
+            processor = AutoProcessor.from_pretrained(model_identifier, **remote_code)
         except Exception:
-            processor = AutoProcessor.from_pretrained(base_model_name)
+            processor = AutoProcessor.from_pretrained(base_model_name, **remote_code)
 
         print("Loading base VLM...")
         model = AutoModelForImageTextToText.from_pretrained(base_model_name, **model_load_kwargs)
@@ -953,7 +960,7 @@ def load_vlm_model_and_processor(config):
     else:
         # Regular VLM (local dir or HuggingFace hub), no adapter.
         print(f"Loading regular VLM from {'local path' if is_local else 'HuggingFace hub'}...")
-        processor = AutoProcessor.from_pretrained(model_identifier)
+        processor = AutoProcessor.from_pretrained(model_identifier, **remote_code)
         model = AutoModelForImageTextToText.from_pretrained(model_identifier, **model_load_kwargs)
 
     # VLM tokenizers usually define a pad token; fall back to eos only if missing.
@@ -1576,12 +1583,13 @@ def _shared_vllm_model(config, is_vlm, work_dir, local_rank, world_size):
         return f.read()
 
 
-def _load_prompt_renderer(model_source, is_vlm):
+def _load_prompt_renderer(config, model_source, is_vlm):
     """The tokenizer (or VLM processor) that renders prompts the way the transformers path does."""
+    remote_code = _remote_code_kwargs(config)
     if is_vlm:
-        return AutoProcessor.from_pretrained(model_source)
+        return AutoProcessor.from_pretrained(model_source, **remote_code)
     try:
-        return AutoTokenizer.from_pretrained(model_source)
+        return AutoTokenizer.from_pretrained(model_source, **remote_code)
     except Exception as e:
         print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
         return AutoTokenizer.from_pretrained(model_source, trust_remote_code=True)
@@ -1629,7 +1637,7 @@ def _run_vllm_checkpoint(
         tempfile.gettempdir(), f"fai_rl_vllm_{run_id or uuid.uuid4().hex}_{checkpoint_idx}"
     )
     model_source = _shared_vllm_model(config, is_vlm, work_dir, local_rank, world_size)
-    renderer = _load_prompt_renderer(model_source, is_vlm)
+    renderer = _load_prompt_renderer(config, model_source, is_vlm)
     tokenizer = getattr(renderer, "tokenizer", renderer)
 
     json_schema = getattr(config, 'json_schema', None)

@@ -1,5 +1,8 @@
 """Validation utilities for configuration parameters."""
 
+import math
+from numbers import Real
+
 
 def validate_api_endpoint(api_endpoint: str) -> None:
     """
@@ -73,3 +76,29 @@ def validate_structured_output_config(config) -> None:
         config.api_key is not None or getattr(config, "api_key_env", None) is not None
     ):
         raise ValueError("json_schema is only supported for local models, not API endpoints")
+
+
+def validate_video_sampling(section: str, has_video_columns: bool, num_frames, fps) -> None:
+    """Reject frame-sampling settings that would fail to decode or decode every frame.
+
+    ``section`` prefixes error messages (e.g. ``"data"`` or ``"inference"``).
+    ``fps`` still takes priority over ``num_frames`` when both are set.
+    """
+    if num_frames is not None and (
+        isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames < 1
+    ):
+        raise ValueError(
+            f"{section}.video_num_frames must be a positive integer, got {num_frames!r}"
+        )
+    if fps is not None and (
+        isinstance(fps, bool) or not isinstance(fps, Real) or not math.isfinite(fps) or fps <= 0
+    ):
+        raise ValueError(
+            f"{section}.video_fps must be a finite number greater than 0, got {fps!r}"
+        )
+    if has_video_columns and num_frames is None and fps is None:
+        raise ValueError(
+            f"Set {section}.video_num_frames or {section}.video_fps when video_columns are "
+            "configured; with both unset every frame of each video is decoded. To keep "
+            "a video's full frame rate, set video_fps to it."
+        )

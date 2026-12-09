@@ -585,6 +585,8 @@ class BaseTrainer(ABC):
             "low_cpu_mem_usage": self.config.model.low_cpu_mem_usage,
             "ignore_mismatched_sizes": self.config.model.ignore_mismatched_sizes,
         }
+        if self.config.model.trust_remote_code:
+            model_kwargs["trust_remote_code"] = True
 
         attn_impl = resolve_transformers_attn_implementation(
             self.config.model.use_flash_attention
@@ -644,7 +646,9 @@ class BaseTrainer(ABC):
         if model_name is None:
             model_name = self.resolved_pretrained_name()
             
-        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_name, trust_remote_code=getattr(self.config.model, "trust_remote_code", False)
+        )
         return prepare_tokenizer_with_model(
             tokenizer,
             model,

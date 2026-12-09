@@ -1,0 +1,123 @@
+# Multimodal (image + text) LoRA SFT recipe for Qwen4-35B-A3B.
+#
+# Qwen4-35B-A3B is a Mixture-of-Experts VLM (~35B total / ~3B active params, plus
+# a ~20B n-gram embedding). All weights must be resident, so the base model
+# (~112GB in bf16) does NOT fit replicated per-GPU. This recipe trains with
+# DeepSpeed ZeRO-3 + CPU offload to shard parameters and optimizer state across
+# GPUs. Launch it multi-GPU through the trainer so it routes to the DeepSpeed
+# launcher:
+#
+#   pip install -e ".[cuda,structured]"   # Qwen4's tokenizer imports xgrammar
+#   python trainers/train.py --num-gpus 8 \
+#     --recipe recipes/training/sft_vlm/qwen4_35b_a3b_lora.yaml
+#
+# The n-gram embedding is a single ~41GB bf16 tensor that ZeRO-3 all-gathers
+# whole on each GPU during the forward pass, so leave that much GPU headroom.
+# Installing flash-linear-attention and causal-conv1d speeds up the Gated
+# DeltaNet layers; without them transformers uses a slower pure-PyTorch path.
+#
+# (Single-GPU is not realistic for this model; use the qwen2_5_vl_3b recipe for
+# smoke tests.) Swap in your own dataset under `data.datasets`.
+model:
+  base_model_name: "Qwen/Qwen4-35B-A3B"
+  torch_dtype: "bfloat16"
+  low_cpu_mem_usage: true
+  load_in_4bit: false
+  use_flash_attention: false       # Qwen4 supports SDPA only; flash_attention_2 fails to load
+  trust_remote_code: true          # Qwen4Tokenizer / Qwen4VLProcessor ship as repo code
+
+  freeze_vision_tower: true
+
+  use_lora: true
+  lora_r: 16
+  lora_alpha: 32                   # ~2x rank
+  lora_dropout: 0.05
+  # Attention projections only; the MoE expert MLPs are left untouched. Qwen4
+  # repeats 3 Gated DeltaNet layers (in_proj_qkv / in_proj_z / out_proj) then 1
+  # sparse-attention layer (q/k/v/o_proj), so listing only q/k/v/o_proj would
+  # adapt just 10 of the 40 language layers.
+  lora_target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - in_proj_qkv
+    - in_proj_z
+    - out_proj
+  lora_bias: "none"
+
+data:
+  datasets:
+    # Placeholder dataset (the 5-row smoke example). Replace with your real data;
+    # the schema is one or more image_columns (URL/path/bytes) + the text columns
+    # listed in dataset_columns. List several image_columns for multi-image rows.
+    - name: "data/sft_vlm/example_training_image_url.csv"
+      image_columns: ["image"]
+      dataset_columns: ["question", "response"]
+
+  image_cache_dir: "data/vlm_image_cache"
+  image_fetch_timeout: 15
+  image_fetch_retries: 3
+  max_image_pixels: 1048576        # ~1MP; raise/lower to trade quality vs. memory
+
+  # system_prompt is a .format() template keyed by the dataset_columns names;
+  # {question} and {response} are filled per row from those columns. The whole
+  # rendered text is one training turn (no prompt/completion masking), so it
+  # includes the {response} target.
+  system_prompt: |
+    You are a helpful multimodal assistant. Answer the user's question based on the image.
+    Question: {question}
+    Response: {response}
+
+training:
+  algorithm: "sft_vlm"
+  output_dir: "models/qwen4-35b-a3b-sft-lora-v1"
+
+  # ZeRO-3 + CPU offload shards/offloads the base weights and optimizer state
+  # so LoRA SFT fits across multiple GPUs. Requires DeepSpeed to be installed.
+  deepspeed_config: "configs/deepspeed/zero3_config.json"
+
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8   # effective batch = 1 x 8 x num_gpus
+  learning_rate: 1.0e-4
+  num_train_epochs: 1
+  max_steps: -1                    # -1 = train for num_train_epochs
+  warmup_steps: 20
+
+  logging_steps: 5
+  save_steps: 50
+  eval_steps: 50
+  eval_enabled: true
+  early_stopping: true  # Hold out eval_split_ratio of train; stop when eval_loss plateaus
+  early_stopping_patience: 3  # Evals with no improvement before stop
+  early_stopping_threshold: 0.0  # Minimum eval_loss delta to reset patience
+  eval_split_ratio: 0.1  # Fraction of mapped train rows held out for eval
+
+  bf16: true
+  fp16: false
+  gradient_checkpointing: true     # essential at this scale
+
+  dataloader_num_workers: 4
+  dataloader_pin_memory: false
+  dataloader_drop_last: true
+
+wandb:
+  enabled: false                                          # Enable W&B logging
+  project: "your-project"                                 # W&B project name
+  entity: "your-wandb-entity"                             # W&B username or team name
+  name: "Qwen4-35B-A3B-LoRA-SFT"                          # Experiment name in W&B
+  tags: ["SFT", "sft_vlm", "qwen4", "35B-A3B", "LoRA"]    # Tags for organizing experiments
+  api_key: null                                           # W&B API key (null = use WANDB_API_KEY env var or prior `wandb login`)
+  base_url: "https://api.wandb.ai"                        # W&B base URL (null = use WANDB_BASE_URL env var)
+
+# S3 Checkpoint Upload
+# Automatically uploads checkpoints and the final model to S3
+s3:
+  enabled: false                                         # Enable S3 checkpoint upload
+  bucket: "your-s3-bucket"                               # S3 bucket name
+  prefix: "checkpoints/qwen4-35b-a3b-sft-lora-v1"        # S3 key prefix (folder path inside bucket)
+  region: null                                           # AWS region (null = use AWS_DEFAULT_REGION env var or boto3 default)
+  endpoint_url: null                                     # Custom S3-compatible endpoint (e.g. MinIO). null = AWS S3
+  upload_checkpoints: true                               # Upload intermediate checkpoints (at every save_steps)
+  upload_final_model: true                               # Upload the final model at end of training
+  delete_local_after_upload: false                       # Delete local checkpoint files after successful upload

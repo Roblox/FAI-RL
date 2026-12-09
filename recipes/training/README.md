@@ -40,6 +40,7 @@ YAML configuration files for all supported training algorithms. Each recipe is a
 | `sft_vlm/qwen3_vl_30b_a3b_lora.yaml` | Local file (image URLs) | HuggingFace Hub | LoRA, Qwen3-VL-30B-A3B MoE VLM |
 | `sft_vlm/qwen3_vl_30b_a3b_qlora.yaml` | Local file (image URLs) | HuggingFace Hub | QLoRA (4-bit), Qwen3-VL-30B-A3B MoE VLM |
 | `sft_vlm/qwen3_vl_30b_a3b_lora_s3_file.yaml` | S3 file (image URLs) | HuggingFace Hub | LoRA, Qwen3-VL-30B-A3B MoE VLM — dataset file loaded from S3 |
+| `sft_vlm/qwen4_35b_a3b_lora.yaml` | Local file (image URLs) | HuggingFace Hub | LoRA, Qwen4-35B-A3B MoE VLM — needs `trust_remote_code` and the `structured` extra |
 
 Fine-tunes a vision-language model on `(image, text) -> response` data, and supports **multiple images per row**. Images can be supplied as **HTTP(S) URLs**, local paths, `s3://` URIs, raw bytes, or **embedded in a Parquet file** (HuggingFace `images: List[Image]` schema) — all fetched/decoded into PIL images at data-loading time. See [Multimodal datasets](#multimodal-datasets-sft_vlm) below.
 

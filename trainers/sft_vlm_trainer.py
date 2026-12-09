@@ -78,7 +78,9 @@ class SFTVLMTrainer(VLMMediaMixin, BaseTrainer):
         processor_name = (
             getattr(self, "_peft_base_model_path", None) or self.config.model.base_model_name
         )
-        self.processor = AutoProcessor.from_pretrained(processor_name)
+        self.processor = AutoProcessor.from_pretrained(
+            processor_name, trust_remote_code=getattr(self.config.model, "trust_remote_code", False)
+        )
         tokenizer = getattr(self.processor, "tokenizer", self.processor)
         if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None):
             tokenizer.pad_token = tokenizer.eos_token

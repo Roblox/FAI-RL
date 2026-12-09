@@ -10,7 +10,11 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from utils.config_validation import validate_api_config, validate_structured_output_config
+from utils.config_validation import (
+    validate_api_config,
+    validate_structured_output_config,
+    validate_video_sampling,
+)
 
 
 @dataclass
@@ -33,6 +37,12 @@ class ModelConfig:
     s3_endpoint_url: Optional[str] = None
 
     ignore_mismatched_sizes: bool = False
+
+    # Run custom Python code shipped in the model repo (auto_map in its
+    # config/tokenizer/processor files). Required by checkpoints whose
+    # tokenizer or processor has no native transformers class, such as
+    # Qwen4's tiktoken-based Qwen4Tokenizer.
+    trust_remote_code: bool = False
 
     # LoRA configuration
     use_lora: bool = False
@@ -71,6 +81,7 @@ class ModelConfig:
             "s3_region": self.s3_region,
             "s3_endpoint_url": self.s3_endpoint_url,
             "ignore_mismatched_sizes": self.ignore_mismatched_sizes,
+            "trust_remote_code": self.trust_remote_code,
             "use_lora": self.use_lora,
             "lora_r": self.lora_r,
             "lora_alpha": self.lora_alpha,
@@ -204,6 +215,12 @@ class DataConfig:
             )
         if self.tools_column and not self.messages_column:
             raise ValueError("data.tools_column requires data.messages_column")
+        validate_video_sampling(
+            "data",
+            any(ds.video_columns for ds in self.datasets),
+            self.video_num_frames,
+            self.video_fps,
+        )
 
     @property
     def split_mode(self) -> bool:
@@ -675,6 +692,9 @@ class InferenceConfig:
     def __post_init__(self):
         validate_structured_output_config(self)
         self._validate_vllm()
+        validate_video_sampling(
+            "inference", bool(self.video_columns), self.video_num_frames, self.video_fps
+        )
         if self.tools_column and not self.messages_column:
             raise ValueError("inference.tools_column requires inference.messages_column")
         if self.messages_column:

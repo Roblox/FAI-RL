@@ -17,10 +17,11 @@ ROLLOUT_RECIPES = sorted(
 )
 
 
-def _trainer(module, cls_name, **training):
+def _trainer(module, cls_name, trust_remote_code=False, **training):
     trainer = object.__new__(getattr(module, cls_name))
     trainer.logger = logging.getLogger(f"test_{cls_name}")
     trainer.config = SimpleNamespace(
+        model=SimpleNamespace(trust_remote_code=trust_remote_code),
         training=TrainingConfig(
             output_dir="out",
             per_device_train_batch_size=8,
@@ -33,6 +34,14 @@ def _trainer(module, cls_name, **training):
         wandb=SimpleNamespace(enabled=False),
     )
     return trainer
+
+
+@pytest.mark.parametrize("trust_remote_code", [True, False])
+def test_grpo_lets_trl_load_the_model_repos_tokenizer(trust_remote_code):
+    # TRL loads GRPO's processing class itself, with args.trust_remote_code.
+    args = _trainer(grpo_trainer, "GRPOTrainer", trust_remote_code=trust_remote_code).setup_training_args()
+
+    assert args.trust_remote_code is trust_remote_code
 
 
 def test_grpo_forwards_beta_to_trl_config():

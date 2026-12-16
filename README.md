@@ -30,6 +30,7 @@ FAI-RL provides a unified, extensible framework for fine-tuning language models 
   - [Training](#training)
   - [Inference](#inference)
   - [Evaluation](#evaluation)
+  - [Merging LoRA Adapters](#merging-lora-adapters)
 - [Supported Methods](#supported-methods)
 - [Write Your Own Training Loop](#write-your-own-training-loop)
 - [Supported Models](#supported-models)
@@ -179,6 +180,28 @@ fai-rl-eval --recipe recipes/evaluation/mmlu/llama3_3B.yaml --debug
 ```
 
 📖 **[Complete Evaluation Guide →](./evaluations/README.md)**
+
+### Merging LoRA Adapters
+
+Merge a LoRA or QLoRA adapter into its base model to produce a standalone HuggingFace checkpoint:
+
+```bash
+# Local adapter to local directory
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged
+
+# S3 adapter to local directory (pass --base-model to override the base in adapter_config.json)
+fai-rl-merge \
+  --adapter s3://bucket/run/checkpoint-100 \
+  --output ./merged \
+  --s3-region us-east-1
+
+# Models requiring custom repo code (e.g. Qwen4)
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged --trust-remote-code
+
+# Required when the base loads as both a text model and a VLM (e.g. Gemma 4)
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged --text   # text algorithms (CPT, SFT, DPO, GRPO, GSPO)
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged --vlm    # SFT_VLM, GRPO_VLM
+```
 
 ## Supported Algorithms
 

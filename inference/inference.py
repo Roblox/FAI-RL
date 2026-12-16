@@ -3,7 +3,6 @@ Main inference script for model inference.
 """
 
 import argparse
-import gc
 import torch
 import os
 import json, csv
@@ -63,10 +62,9 @@ warnings.filterwarnings("ignore", category=UserWarning, module="pydantic._intern
 warnings.filterwarnings("ignore", message=".*'repr' attribute.*has no effect.*")
 warnings.filterwarnings("ignore", message=".*'frozen' attribute.*has no effect.*")
 from pathlib import Path
-from peft import PeftConfig
 
 from core.config import ExperimentConfig
-from core.peft_lora import peft_model_from_pretrained
+from core.merge import load_merged_adapter, merge_adapter, resolve_adapter_base
 from utils.config_validation import validate_api_config
 from utils.recipe_overrides import apply_overrides_to_recipe, load_recipe_from_yaml
 from utils.logging_utils import setup_logging, SafeLogger
@@ -713,7 +711,7 @@ def _build_model_load_kwargs():
     print(f"Running on {device_type.upper()} with dtype: {optimal_dtype}")
 
     model_load_kwargs: Dict[str, Any] = {
-        "torch_dtype": optimal_dtype,
+        "dtype": optimal_dtype,
         "device_map": device_map,
     }
     attn_impl = resolve_transformers_attn_implementation(False)
@@ -745,49 +743,15 @@ def load_model_and_tokenizer(config):
         is_peft_checkpoint = os.path.exists(adapter_config_path)
     
     if is_peft_checkpoint:
-        print("Detected PEFT/LoRA checkpoint, loading base model first...")
-        
-        # Load the PEFT config to get the base model name
-        peft_config = PeftConfig.from_pretrained(model_identifier)
-        base_model_name = peft_config.base_model_name_or_path
-        
-        print(f"Base model: {base_model_name}")
-        
-        # Load tokenizer from base model instead of checkpoint to avoid conversion issues
-        print("Loading tokenizer from base model...")
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(base_model_name, **remote_code)
-        except Exception as e:
-            print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
-            tokenizer = AutoTokenizer.from_pretrained(
-                base_model_name,
-                trust_remote_code=True
-            )
-        
-        # Load base model first WITHOUT adapter
-        print("Loading base model...")
-        model = AutoModelForCausalLM.from_pretrained(
+        base_model_name = resolve_adapter_base(model_identifier)
+        print(f"Detected PEFT/LoRA checkpoint; base model: {base_model_name}")
+        model, tokenizer = load_merged_adapter(
+            model_identifier,
             base_model_name,
-            **model_load_kwargs,
+            is_vlm=False,
+            model_load_kwargs=_build_model_load_kwargs(),
+            trust_remote_code=getattr(config, "trust_remote_code", False),
         )
-
-        # Match the same padding/embedding policy used during training. Legacy
-        # adapters that stored resized embeddings are handled explicitly.
-        tokenizer = prepare_tokenizer_with_model(
-            tokenizer,
-            model,
-            adapter_path=model_identifier,
-            logger=logger,
-        )
-        
-        # Now load the PEFT adapter
-        print("Loading PEFT adapter...")
-        model = peft_model_from_pretrained(model, model_identifier)
-        
-        # Merge adapter weights for faster inference
-        print("Merging adapter weights...")
-        model = model.merge_and_unload()
-        
     else:
         # Regular model loading (non-PEFT) - can be local or from HuggingFace hub
         print(f"Loading regular model from {'local path' if is_local else 'HuggingFace hub'}...")
@@ -939,26 +903,15 @@ def load_vlm_model_and_processor(config):
         is_peft_checkpoint = os.path.exists(adapter_config_path)
 
     if is_peft_checkpoint:
-        print("Detected PEFT/LoRA checkpoint, loading base VLM first...")
-        peft_config = PeftConfig.from_pretrained(model_identifier)
-        base_model_name = peft_config.base_model_name_or_path
-        print(f"Base model: {base_model_name}")
-
-        # The trainer saves the processor alongside the adapter; prefer that so
-        # any processor tweaks are preserved, falling back to the base model.
-        try:
-            processor = AutoProcessor.from_pretrained(model_identifier, **remote_code)
-        except Exception:
-            processor = AutoProcessor.from_pretrained(base_model_name, **remote_code)
-
-        print("Loading base VLM...")
-        model = AutoModelForImageTextToText.from_pretrained(base_model_name, **model_load_kwargs)
-
-        print("Loading PEFT adapter...")
-        model = peft_model_from_pretrained(model, model_identifier)
-
-        print("Merging adapter weights...")
-        model = model.merge_and_unload()
+        base_model_name = resolve_adapter_base(model_identifier)
+        print(f"Detected PEFT/LoRA checkpoint; base VLM: {base_model_name}")
+        model, processor = load_merged_adapter(
+            model_identifier,
+            base_model_name,
+            is_vlm=True,
+            model_load_kwargs=_build_model_load_kwargs(),
+            trust_remote_code=getattr(config, "trust_remote_code", False),
+        )
     else:
         # Regular VLM (local dir or HuggingFace hub), no adapter.
         print(f"Loading regular VLM from {'local path' if is_local else 'HuggingFace hub'}...")
@@ -1543,8 +1496,8 @@ def _prepare_vllm_model(config, is_vlm, work_dir):
     """Return a model vLLM can load: a Hub id, a local dir, or a merged copy in work_dir.
 
     s3:// checkpoints are downloaded into work_dir. vLLM cannot load a PEFT
-    adapter as a model, so adapters are merged into their base model with the
-    transformers loaders and saved to work_dir.
+    adapter as a model, so adapters are merged into their base model via the
+    canonical ``core.merge.merge_adapter`` helper and saved to work_dir.
     """
     import shutil
 
@@ -1554,20 +1507,17 @@ def _prepare_vllm_model(config, is_vlm, work_dir):
         return model_identifier
 
     merged_dir = os.path.join(work_dir, "merged")
-    original_model_path = config.model_path
-    config.model_path = model_identifier
-    try:
-        loader = load_vlm_model_and_processor if is_vlm else load_model_and_tokenizer
-        model, tokenizer = loader(config)
-    finally:
-        config.model_path = original_model_path
-    print(f"Saving merged model for vLLM to {merged_dir}")
-    model.save_pretrained(merged_dir)
-    tokenizer.save_pretrained(merged_dir)
-    del model, tokenizer
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    print(f"Merging PEFT adapter for vLLM into {merged_dir}")
+    merge_adapter(
+        adapter_path=model_identifier,
+        output_dir=merged_dir,
+        trust_remote_code=getattr(config, "trust_remote_code", False),
+        is_vlm=is_vlm,
+        model_load_kwargs=_build_model_load_kwargs(),
+        s3_region=getattr(config, "s3_region", None),
+        s3_endpoint_url=getattr(config, "s3_endpoint_url", None),
+        work_dir=work_dir,
+    )
     shutil.rmtree(download_dir, ignore_errors=True)
     return merged_dir
 

@@ -35,19 +35,34 @@ def _gemma4_clippable_linear_cls() -> Optional[type]:
     return Gemma4ClippableLinear
 
 
-def _copy_clip_buffers(lora_layer: nn.Module, original: nn.Module) -> None:
+def _copy_clip_buffers(dst: nn.Module, src: nn.Module) -> None:
     for name in _CLIP_BUFFERS:
-        buf = getattr(original, name, None)
+        buf = getattr(src, name, None)
         if buf is None:
             continue
         tensor = buf.detach().clone() if torch.is_tensor(buf) else buf
-        if name in lora_layer._buffers:
-            del lora_layer._buffers[name]
-        lora_layer.register_buffer(name, tensor)
+        if name in dst._buffers:
+            del dst._buffers[name]
+        dst.register_buffer(name, tensor)
 
 
 def _install_clipping(lora_layer: nn.Module, original: nn.Module) -> nn.Module:
     """Keep Gemma4 clip semantics on the LoRA-wrapped inner linear."""
+    def unload_and_optionally_merge_module(
+        self, merge: bool = True, safe_merge: bool = False, adapter_names=None
+    ) -> nn.Module:
+        if merge:
+            self.merge(safe_merge=safe_merge, adapter_names=adapter_names)
+        original.linear = self.get_base_layer()
+        # The wrapper is what the model holds after unload, and .to()/.cast calls
+        # only reached the LoRA copy of the clip buffers while it was wrapped.
+        _copy_clip_buffers(original, self)
+        return original
+
+    lora_layer.unload_and_optionally_merge_module = types.MethodType(
+        unload_and_optionally_merge_module, lora_layer
+    )
+
     use_clip = bool(getattr(original, "use_clipped_linears", False))
     lora_layer.use_clipped_linears = use_clip
     if not use_clip:

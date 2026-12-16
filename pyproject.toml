@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "FAI-RL"
-version = "0.2.41"
+version = "0.2.42"
 description = "Foundation of AI - Reinforcement learning Library"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -83,6 +83,7 @@ Issues = "https://github.com/Roblox/FAI-RL/issues"
 fai-rl-train = "trainers.train:main"
 fai-rl-inference = "inference.inference:main"
 fai-rl-eval = "evaluations.eval:main"
+fai-rl-merge = "core.merge:main"
 
 [tool.setuptools]
 packages.find = {}

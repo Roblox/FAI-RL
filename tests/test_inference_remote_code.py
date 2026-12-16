@@ -11,6 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import core.merge as merge_module
 import inference.inference as inference_module
 import inference.vllm_inference as vllm_module
 from core.config import InferenceConfig
@@ -31,11 +32,11 @@ def _stub_vlm_lora_checkpoint(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(inference_module, "_build_model_load_kwargs", lambda: {"device_map": "auto"})
     monkeypatch.setattr(
-        inference_module.PeftConfig,
+        merge_module.PeftConfig,
         "from_pretrained",
         lambda _path: SimpleNamespace(base_model_name_or_path="Qwen/Qwen4-35B-A3B"),
     )
-    monkeypatch.setattr(inference_module, "peft_model_from_pretrained", lambda model, _path: model)
+    monkeypatch.setattr(merge_module, "peft_model_from_pretrained", lambda model, _path: model)
 
     calls = {}
 

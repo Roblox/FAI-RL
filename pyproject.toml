@@ -83,6 +83,7 @@ Issues = "https://github.com/Roblox/FAI-RL/issues"
 fai-rl-train = "trainers.train:main"
 fai-rl-inference = "inference.inference:main"
 fai-rl-eval = "evaluations.eval:main"
+fai-rl-merge = "core.merge:main"
 
 [tool.setuptools]
 packages.find = {}

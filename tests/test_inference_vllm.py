@@ -504,7 +504,7 @@ def test_local_adapter_is_merged_without_touching_the_original(monkeypatch, tmp_
         os.makedirs(kwargs["output_dir"], exist_ok=True)
 
     monkeypatch.setattr(inference_module, "merge_adapter", fake_merge)
-    config = InferenceConfig(model_paths=[str(adapter)])
+    config = InferenceConfig(model_paths=[str(adapter)], s3_endpoint_url="https://minio.local")
     config.model_path = str(adapter)
     work_dir = tmp_path / "work"
 
@@ -515,6 +515,8 @@ def test_local_adapter_is_merged_without_touching_the_original(monkeypatch, tmp_
     assert calls[0]["adapter_path"] == str(adapter)
     assert calls[0]["output_dir"] == merged
     assert calls[0]["model_load_kwargs"] == inference_module._build_model_load_kwargs()
+    assert calls[0]["s3_endpoint_url"] == "https://minio.local"
+    assert calls[0]["work_dir"] == str(work_dir)
     assert config.model_path == str(adapter)
     assert (adapter / "adapter_config.json").exists()
 

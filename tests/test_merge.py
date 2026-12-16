@@ -55,7 +55,7 @@ def fake_loaders(monkeypatch):
     calls = {"downloads": [], "tokenizer_calls": []}
 
     def fake_download(s3_uri, local_dir, **kwargs):
-        calls["downloads"].append((s3_uri, kwargs.get("exclude")))
+        calls["downloads"].append((s3_uri, kwargs.get("exclude"), kwargs.get("endpoint_url")))
         Path(local_dir).mkdir(parents=True, exist_ok=True)
         if s3_uri.endswith("/checkpoint-10"):
             _write_adapter(Path(local_dir), "s3://bucket/prev-run/checkpoint-50")
@@ -193,11 +193,12 @@ def test_merge_adapter_resolves_s3_adapter_and_s3_base(fake_loaders, tmp_path):
     merge_adapter(
         adapter_path="s3://bucket/run/checkpoint-10",
         output_dir=str(output_dir),
+        s3_endpoint_url="https://minio.local",
     )
 
     assert fake_loaders["downloads"] == [
-        ("s3://bucket/run/checkpoint-10", TRAINING_STATE_PATTERNS),
-        ("s3://bucket/prev-run/checkpoint-50", TRAINING_STATE_PATTERNS),
+        ("s3://bucket/run/checkpoint-10", TRAINING_STATE_PATTERNS, "https://minio.local"),
+        ("s3://bucket/prev-run/checkpoint-50", TRAINING_STATE_PATTERNS, "https://minio.local"),
     ]
     assert (output_dir / "config.json").exists()
 
@@ -243,6 +244,16 @@ def test_remote_code_files_come_from_the_hub_snapshot_only_when_trusted(monkeypa
     assert requested == [("Qwen/Qwen4-35B-A3B", ["*.py"])]
     assert (trusted_out / "modeling_qwen4.py").read_text() == "# repo code"
 
+    local_untrusted = tmp_path / "local_untrusted"
+    local_untrusted.mkdir()
+    merge_mod._copy_remote_code_files(str(snapshot), str(local_untrusted), False)
+    assert not (local_untrusted / "modeling_qwen4.py").exists()
+
+    local_trusted = tmp_path / "local_trusted"
+    local_trusted.mkdir()
+    merge_mod._copy_remote_code_files(str(snapshot), str(local_trusted), True)
+    assert (local_trusted / "modeling_qwen4.py").read_text() == "# repo code"
+
 
 def test_cli_main_forwards_arguments(monkeypatch):
     captured = {}
@@ -258,6 +269,8 @@ def test_cli_main_forwards_arguments(monkeypatch):
             "--output",
             "/tmp/merged",
             "--trust-remote-code",
+            "--s3-endpoint-url",
+            "https://minio.local",
         ]
     )
     assert rc == 0
@@ -265,6 +278,7 @@ def test_cli_main_forwards_arguments(monkeypatch):
     assert captured["output_dir"] == "/tmp/merged"
     assert captured["trust_remote_code"] is True
     assert captured["is_vlm"] is None
+    assert captured["s3_endpoint_url"] == "https://minio.local"
 
 
 @pytest.mark.parametrize(("flag", "expected"), [("--vlm", True), ("--text", False)])
@@ -278,3 +292,37 @@ def test_cli_mode_flags_set_is_vlm(monkeypatch, flag, expected):
 def test_cli_rejects_vlm_and_text_together():
     with pytest.raises(SystemExit):
         merge_mod.parse_args(["--adapter", "/a", "--output", "/o", "--vlm", "--text"])
+
+
+def test_merge_adapter_rejects_output_dir_matching_or_containing_adapter(tmp_path):
+    adapter_dir = tmp_path / "adapter"
+    _write_adapter(adapter_dir, "gpt2")
+
+    with pytest.raises(ValueError, match="adapter directory itself"):
+        merge_adapter(adapter_path=str(adapter_dir), output_dir=str(adapter_dir))
+
+    existing_adapter_out = tmp_path / "existing"
+    _write_adapter(existing_adapter_out, "gpt2")
+    with pytest.raises(ValueError, match="already contains adapter_config.json"):
+        merge_adapter(adapter_path=str(adapter_dir), output_dir=str(existing_adapter_out))
+
+
+def test_merge_adapter_uses_caller_work_dir_for_temp_downloads(fake_loaders, monkeypatch, tmp_path):
+    work_root = tmp_path / "custom_work"
+    work_root.mkdir()
+    download_dirs = []
+    orig_download = merge_mod.download_directory_from_s3
+
+    def recording_download(s3_uri, local_dir, **kwargs):
+        download_dirs.append(Path(local_dir))
+        return orig_download(s3_uri, local_dir, **kwargs)
+
+    monkeypatch.setattr(merge_mod, "download_directory_from_s3", recording_download)
+    merge_adapter(
+        adapter_path="s3://bucket/run/checkpoint-10",
+        output_dir=str(tmp_path / "merged"),
+        work_dir=str(work_root),
+    )
+
+    assert len(download_dirs) == 2
+    assert all(work_root in d.parents for d in download_dirs)

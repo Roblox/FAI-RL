@@ -1515,6 +1515,8 @@ def _prepare_vllm_model(config, is_vlm, work_dir):
         is_vlm=is_vlm,
         model_load_kwargs=_build_model_load_kwargs(),
         s3_region=getattr(config, "s3_region", None),
+        s3_endpoint_url=getattr(config, "s3_endpoint_url", None),
+        work_dir=work_dir,
     )
     shutil.rmtree(download_dir, ignore_errors=True)
     return merged_dir

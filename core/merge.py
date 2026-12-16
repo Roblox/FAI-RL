@@ -140,11 +140,14 @@ def load_merged_adapter(
     return model, tokenizer_or_processor
 
 
-def _download_s3_dir(uri: str, local_dir: str, region: Optional[str]) -> str:
+def _download_s3_dir(
+    uri: str, local_dir: str, region: Optional[str], endpoint_url: Optional[str] = None
+) -> str:
     download_directory_from_s3(
         s3_uri=uri,
         local_dir=local_dir,
         region=region,
+        endpoint_url=endpoint_url,
         exclude=TRAINING_STATE_PATTERNS,
     )
     return local_dir
@@ -157,12 +160,9 @@ def _copy_remote_code_files(base: str, output_dir: str, trust_remote_code: bool)
     with ``trust_remote_code`` without them. Hub bases are read from the
     snapshot cache, since they have no local directory to copy from.
     """
-    if os.path.isdir(base):
-        source = base
-    elif trust_remote_code:
-        source = snapshot_download(base, allow_patterns=["*.py"])
-    else:
+    if not trust_remote_code:
         return
+    source = base if os.path.isdir(base) else snapshot_download(base, allow_patterns=["*.py"])
     for py_file in Path(source).glob("*.py"):
         shutil.copy2(py_file, Path(output_dir) / py_file.name)
 
@@ -176,15 +176,27 @@ def merge_adapter(
     is_vlm: Optional[bool] = None,
     model_load_kwargs: Optional[Dict[str, Any]] = None,
     s3_region: Optional[str] = None,
+    s3_endpoint_url: Optional[str] = None,
+    work_dir: Optional[str] = None,
 ) -> None:
     """Merge a PEFT LoRA/QLoRA adapter into its base model and save locally.
 
     ``is_vlm=None`` detects a VLM from the base model config.
     """
+    abs_output = os.path.abspath(output_dir)
+    if not adapter_path.startswith("s3://") and abs_output == os.path.abspath(adapter_path):
+        raise ValueError(f"output_dir must not be the adapter directory itself: {output_dir}")
+    if os.path.exists(os.path.join(abs_output, _ADAPTER_CONFIG)):
+        raise ValueError(
+            f"output_dir already contains {_ADAPTER_CONFIG}; choose an empty directory: {output_dir}"
+        )
+
     remote = {"trust_remote_code": True} if trust_remote_code else {}
-    with tempfile.TemporaryDirectory(prefix="fai_rl_merge_") as work:
+    with tempfile.TemporaryDirectory(prefix="fai_rl_merge_", dir=work_dir) as work:
         if adapter_path.startswith("s3://"):
-            adapter_dir = _download_s3_dir(adapter_path, os.path.join(work, "adapter"), s3_region)
+            adapter_dir = _download_s3_dir(
+                adapter_path, os.path.join(work, "adapter"), s3_region, s3_endpoint_url
+            )
         else:
             adapter_dir = os.path.abspath(adapter_path)
         if not os.path.exists(os.path.join(adapter_dir, _ADAPTER_CONFIG)):
@@ -192,7 +204,7 @@ def merge_adapter(
 
         base_name = resolve_adapter_base(adapter_dir, base_model)
         base_dir = (
-            _download_s3_dir(base_name, os.path.join(work, "base"), s3_region)
+            _download_s3_dir(base_name, os.path.join(work, "base"), s3_region, s3_endpoint_url)
             if base_name.startswith("s3://")
             else base_name
         )
@@ -276,6 +288,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional AWS region override for S3 downloads.",
     )
+    parser.add_argument(
+        "--s3-endpoint-url",
+        default=None,
+        help="Optional custom S3-compatible endpoint URL for S3 downloads.",
+    )
     return parser.parse_args(argv)
 
 
@@ -292,6 +309,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         trust_remote_code=args.trust_remote_code,
         is_vlm=args.is_vlm,
         s3_region=args.s3_region,
+        s3_endpoint_url=args.s3_endpoint_url,
     )
     return 0
 

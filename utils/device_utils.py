@@ -144,6 +144,14 @@ def flash_attn_installed() -> bool:
         return False
 
 
+def flash_attn_3_installed() -> bool:
+    """Return True if the Flash Attention 3 package (``flash_attn_interface``) is importable."""
+    try:
+        return importlib.util.find_spec("flash_attn_interface") is not None
+    except Exception:
+        return False
+
+
 def flash_attn_4_installed() -> bool:
     """Return True if the flash-attn-4 distribution (``flash_attn.cute``) is installed.
 
@@ -163,8 +171,12 @@ def resolve_transformers_attn_implementation(
     """Choose ``attn_implementation`` for ``transformers`` model loading.
 
     With ``flash_attention_version=4``, returns ``flash_attention_4`` when the
-    flash-attn-4 package is installed and the GPU is Hopper (sm90) or newer;
+    flash-attn-4 package is installed and the GPU is Blackwell (sm100) or newer;
     otherwise it logs a warning and continues with the version 2 rules below.
+
+    With ``flash_attention_version=3``, returns ``flash_attention_3`` when the
+    flash-attn-3 package is installed and the GPU is Hopper (sm90); otherwise it
+    falls back to Flash Attention 2. Flash Attention 3 has no Blackwell build.
 
     When ``use_flash_attention`` is True but ``flash_attn`` is not installed, falls back
     to ``sdpa`` on CUDA (or ``eager`` otherwise) instead of raising ImportError.
@@ -173,17 +185,17 @@ def resolve_transformers_attn_implementation(
     config cannot implicitly require ``flash_attn``.
 
     Returns:
-        ``\"flash_attention_4\"``, ``\"flash_attention_2\"``, ``\"sdpa\"``, ``\"eager\"``,
-        or ``None`` (omit kwarg).
+        ``\"flash_attention_4\"``, ``\"flash_attention_3\"``, ``\"flash_attention_2\"``,
+        ``\"sdpa\"``, ``\"eager\"``, or ``None`` (omit kwarg).
     """
-    if flash_attention_version not in (2, 4):
+    if flash_attention_version not in (2, 3, 4):
         raise ValueError(
-            f"model.flash_attention_version must be 2 or 4, got {flash_attention_version!r}"
+            f"model.flash_attention_version must be 2, 3, or 4, got {flash_attention_version!r}"
         )
     if use_flash_attention and flash_attention_version == 4:
-        if not is_cuda_available() or torch.cuda.get_device_capability()[0] < 9:
+        if not is_cuda_available() or torch.cuda.get_device_capability()[0] < 10:
             logger.warning(
-                "model.flash_attention_version is 4 but this GPU is older than Hopper (sm90). "
+                "model.flash_attention_version is 4 but this GPU is older than Blackwell (sm100). "
                 "Falling back to Flash Attention 2."
             )
         elif not flash_attn_4_installed():
@@ -193,6 +205,19 @@ def resolve_transformers_attn_implementation(
             )
         else:
             return "flash_attention_4"
+    if use_flash_attention and flash_attention_version == 3:
+        if not is_cuda_available() or torch.cuda.get_device_capability()[0] != 9:
+            logger.warning(
+                "model.flash_attention_version is 3 but this GPU is not Hopper (sm90). "
+                "Falling back to Flash Attention 2."
+            )
+        elif not flash_attn_3_installed():
+            logger.warning(
+                "model.flash_attention_version is 3 but flash-attn-3 is not installed. "
+                "Falling back to Flash Attention 2."
+            )
+        else:
+            return "flash_attention_3"
     if use_flash_attention:
         if flash_attn_installed():
             return "flash_attention_2"

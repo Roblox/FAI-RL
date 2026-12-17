@@ -12,22 +12,27 @@ from utils.device_utils import resolve_transformers_attn_implementation
 def gpu(monkeypatch):
     """Pretend a CUDA GPU of the given compute capability, with flash-attn 2 installed."""
 
-    def set_gpu(major, fa4_installed=True):
+    def set_gpu(major, fa3_installed=True, fa4_installed=True):
         monkeypatch.setattr(device_utils, "is_cuda_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (major, 0))
         monkeypatch.setattr(device_utils, "flash_attn_installed", lambda: True)
+        monkeypatch.setattr(device_utils, "flash_attn_3_installed", lambda: fa3_installed)
         monkeypatch.setattr(device_utils, "flash_attn_4_installed", lambda: fa4_installed)
 
     return set_gpu
 
 
-@pytest.mark.parametrize("major", [9, 10])
-def test_version_4_uses_flash_attention_4_on_hopper_and_blackwell(gpu, major):
-    gpu(major)
+def test_version_4_uses_flash_attention_4_on_blackwell(gpu):
+    gpu(10)
     assert resolve_transformers_attn_implementation(True, 4) == "flash_attention_4"
 
 
-def test_version_4_falls_back_to_flash_attention_2_before_hopper(gpu):
+def test_version_4_falls_back_to_flash_attention_2_on_hopper(gpu):
+    gpu(9)
+    assert resolve_transformers_attn_implementation(True, 4) == "flash_attention_2"
+
+
+def test_version_4_falls_back_to_flash_attention_2_before_blackwell(gpu):
     gpu(8)
     assert resolve_transformers_attn_implementation(True, 4) == "flash_attention_2"
 
@@ -35,6 +40,21 @@ def test_version_4_falls_back_to_flash_attention_2_before_hopper(gpu):
 def test_version_4_falls_back_to_flash_attention_2_without_the_package(gpu):
     gpu(10, fa4_installed=False)
     assert resolve_transformers_attn_implementation(True, 4) == "flash_attention_2"
+
+
+def test_version_3_uses_flash_attention_3_on_hopper(gpu):
+    gpu(9)
+    assert resolve_transformers_attn_implementation(True, 3) == "flash_attention_3"
+
+
+def test_version_3_falls_back_to_flash_attention_2_on_blackwell(gpu):
+    gpu(10)
+    assert resolve_transformers_attn_implementation(True, 3) == "flash_attention_2"
+
+
+def test_version_3_falls_back_to_flash_attention_2_without_the_package(gpu):
+    gpu(9, fa3_installed=False)
+    assert resolve_transformers_attn_implementation(True, 3) == "flash_attention_2"
 
 
 def test_default_version_keeps_flash_attention_2(gpu):
@@ -50,7 +70,7 @@ def test_version_4_without_use_flash_attention_stays_on_sdpa(gpu):
 def test_unknown_version_is_rejected(gpu):
     gpu(10)
     with pytest.raises(ValueError, match="flash_attention_version"):
-        resolve_transformers_attn_implementation(True, 3)
+        resolve_transformers_attn_implementation(True, 5)
 
 
 def test_flash_attn_4_detection_ignores_the_flash_attn_2_bundled_cute(monkeypatch):

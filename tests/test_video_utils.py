@@ -26,6 +26,56 @@ def test_sample_kwargs_empty_when_neither_set():
     assert video_utils._sample_kwargs(num_frames=None, fps=None) == {}
 
 
+# ------------------------ frame-sampling config ---------------------------
+
+def _video_data_config(**overrides):
+    from core.config import DataConfig, DatasetInfo
+
+    return DataConfig(datasets=[DatasetInfo(name="d", video_columns=["video"])], **overrides)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{}, {"video_num_frames": None, "video_fps": 2.0}, {"video_num_frames": 8, "video_fps": 1}],
+)
+def test_valid_video_sampling_settings_are_accepted(overrides):
+    from core.config import InferenceConfig
+
+    _video_data_config(**overrides)
+    InferenceConfig(video_columns=["video"], **overrides)
+
+
+def test_video_sampling_requires_a_setting_only_when_videos_are_configured():
+    from core.config import DataConfig, InferenceConfig
+
+    with pytest.raises(ValueError, match="data.video_num_frames or data.video_fps"):
+        _video_data_config(video_num_frames=None)
+    with pytest.raises(ValueError, match="inference.video_num_frames or inference.video_fps"):
+        InferenceConfig(video_columns=["video"], video_num_frames=None)
+    DataConfig(video_num_frames=None)
+    InferenceConfig(video_num_frames=None)
+
+
+@pytest.mark.parametrize("num_frames", [0, -1, 2.5, True, "8"])
+def test_invalid_video_num_frames_is_rejected(num_frames):
+    from core.config import DataConfig, InferenceConfig
+
+    with pytest.raises(ValueError, match="data.video_num_frames must be a positive integer"):
+        DataConfig(video_num_frames=num_frames)
+    with pytest.raises(ValueError, match="inference.video_num_frames must be a positive integer"):
+        InferenceConfig(video_num_frames=num_frames)
+
+
+@pytest.mark.parametrize("fps", [0, -1.0, float("nan"), float("inf"), True, "2"])
+def test_invalid_video_fps_is_rejected(fps):
+    from core.config import DataConfig, InferenceConfig
+
+    with pytest.raises(ValueError, match="data.video_fps must be a finite number greater than 0"):
+        DataConfig(video_fps=fps)
+    with pytest.raises(ValueError, match="inference.video_fps must be a finite number"):
+        InferenceConfig(video_fps=fps)
+
+
 # ------------------------------ fetch_video -------------------------------
 
 def test_fetch_video_caches_raw_file_and_decodes_once(tmp_path, monkeypatch):

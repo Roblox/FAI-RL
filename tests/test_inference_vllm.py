@@ -346,7 +346,7 @@ def vllm_run(monkeypatch, tmp_path, tiny_lm):
         or "model-dir",
     )
     monkeypatch.setattr(
-        inference_module, "_load_prompt_renderer", lambda _source, _is_vlm: tokenizer
+        inference_module, "_load_prompt_renderer", lambda _config, _source, _is_vlm: tokenizer
     )
     monkeypatch.setattr(vllm_module, "VllmGenerator", _FakeGenerator)
     monkeypatch.setattr(
@@ -497,37 +497,38 @@ def test_local_adapter_is_merged_without_touching_the_original(monkeypatch, tmp_
     adapter = tmp_path / "checkpoint-10"
     adapter.mkdir()
     (adapter / "adapter_config.json").write_text("{}")
-    saved, loaded_from = [], []
+    calls = []
 
-    def load(config):
-        loaded_from.append(config.model_path)
-        return _SavableModel(saved), _SavableModel(saved)
+    def fake_merge(**kwargs):
+        calls.append(kwargs)
+        os.makedirs(kwargs["output_dir"], exist_ok=True)
 
-    monkeypatch.setattr(inference_module, "load_model_and_tokenizer", load)
-    config = InferenceConfig(model_paths=[str(adapter)])
+    monkeypatch.setattr(inference_module, "merge_adapter", fake_merge)
+    config = InferenceConfig(model_paths=[str(adapter)], s3_endpoint_url="https://minio.local")
     config.model_path = str(adapter)
     work_dir = tmp_path / "work"
 
     merged = inference_module._prepare_vllm_model(config, False, str(work_dir))
 
     assert merged == str(work_dir / "merged")
-    assert loaded_from == [str(adapter)] and saved == [merged, merged]
+    assert len(calls) == 1
+    assert calls[0]["adapter_path"] == str(adapter)
+    assert calls[0]["output_dir"] == merged
+    assert calls[0]["model_load_kwargs"] == inference_module._build_model_load_kwargs()
+    assert calls[0]["s3_endpoint_url"] == "https://minio.local"
+    assert calls[0]["work_dir"] == str(work_dir)
     assert config.model_path == str(adapter)
     assert (adapter / "adapter_config.json").exists()
 
 
 def test_s3_adapter_is_downloaded_merged_and_the_download_removed(monkeypatch, tmp_path):
+    import utils.s3_utils
+
     def download(s3_uri, local_dir, **_kwargs):
         Path(local_dir, "adapter_config.json").write_text("{}")
 
-    import utils.s3_utils
-
     monkeypatch.setattr(utils.s3_utils, "download_directory_from_s3", download)
-    monkeypatch.setattr(
-        inference_module,
-        "load_model_and_tokenizer",
-        lambda _c: (_SavableModel([]), _SavableModel([])),
-    )
+    monkeypatch.setattr(inference_module, "merge_adapter", lambda **_kwargs: None)
     config = InferenceConfig(model_paths=["s3://bucket/run/checkpoint-10"])
     config.model_path = "s3://bucket/run/checkpoint-10"
 

@@ -78,7 +78,9 @@ class SFTVLMTrainer(VLMMediaMixin, BaseTrainer):
         processor_name = (
             getattr(self, "_peft_base_model_path", None) or self.config.model.base_model_name
         )
-        self.processor = AutoProcessor.from_pretrained(processor_name)
+        self.processor = AutoProcessor.from_pretrained(
+            processor_name, trust_remote_code=getattr(self.config.model, "trust_remote_code", False)
+        )
         tokenizer = getattr(self.processor, "tokenizer", self.processor)
         if getattr(tokenizer, "pad_token", None) is None and getattr(tokenizer, "eos_token", None):
             tokenizer.pad_token = tokenizer.eos_token
@@ -331,6 +333,7 @@ class SFTVLMTrainer(VLMMediaMixin, BaseTrainer):
             max_steps=self.config.training.max_steps,
             logging_steps=self.config.training.logging_steps,
             save_steps=self.config.training.save_steps,
+            save_only_model=self.config.training.save_only_model,
             eval_steps=self.config.training.eval_steps,
             warmup_steps=self.config.training.warmup_steps,
             bf16=self.config.training.bf16,

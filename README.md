@@ -30,6 +30,7 @@ FAI-RL provides a unified, extensible framework for fine-tuning language models 
   - [Training](#training)
   - [Inference](#inference)
   - [Evaluation](#evaluation)
+  - [Merging LoRA Adapters](#merging-lora-adapters)
 - [Supported Methods](#supported-methods)
 - [Write Your Own Training Loop](#write-your-own-training-loop)
 - [Supported Models](#supported-models)
@@ -179,6 +180,28 @@ fai-rl-eval --recipe recipes/evaluation/mmlu/llama3_3B.yaml --debug
 ```
 
 📖 **[Complete Evaluation Guide →](./evaluations/README.md)**
+
+### Merging LoRA Adapters
+
+Merge a LoRA or QLoRA adapter into its base model to produce a standalone HuggingFace checkpoint:
+
+```bash
+# Local adapter to local directory
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged
+
+# S3 adapter to local directory (pass --base-model to override the base in adapter_config.json)
+fai-rl-merge \
+  --adapter s3://bucket/run/checkpoint-100 \
+  --output ./merged \
+  --s3-region us-east-1
+
+# Models requiring custom repo code (e.g. Qwen4)
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged --trust-remote-code
+
+# Required when the base loads as both a text model and a VLM (e.g. Gemma 4)
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged --text   # text algorithms (CPT, SFT, DPO, GRPO, GSPO)
+fai-rl-merge --adapter ./checkpoint-100 --output ./merged --vlm    # SFT_VLM, GRPO_VLM
+```
 
 ## Supported Algorithms
 
@@ -656,33 +679,3 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
-
-## For Maintainers
-
-<details>
-<summary>Publishing a New Release</summary>
-
-Releases must be published from the repository's
-[GitHub Releases page](https://github.com/Roblox/FAI-RL/releases). Publishing
-a GitHub release triggers `.github/workflows/python-publish.yml`, which builds
-the distributions and uploads them to PyPI.
-
-1. **Update and merge the version** in `pyproject.toml`:
-```toml
-[project]
-name = "FAI-RL"
-version = "X.Y.Z"  # Increment version
-```
-
-2. Open [GitHub Releases](https://github.com/Roblox/FAI-RL/releases), select
-   **Draft a new release**, and create tag `vX.Y.Z` from the merged `main`
-   branch.
-3. Use `vX.Y.Z` as the release title, add concise release notes, and select
-   **Publish release**.
-4. Verify the **Upload Python Package** workflow succeeds and that version
-   `X.Y.Z` is available from [PyPI](https://pypi.org/project/FAI-RL/) before
-   consumers pin or deploy it.
-
-The tag and `pyproject.toml` version must match. PyPI versions are immutable,
-so do not reuse a version after it has been published.
-</details>

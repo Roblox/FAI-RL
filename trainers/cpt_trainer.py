@@ -128,6 +128,7 @@ class CPTTrainer(BaseTrainer):
             max_steps=self.config.training.max_steps,
             logging_steps=self.config.training.logging_steps,
             save_steps=self.config.training.save_steps,
+            save_only_model=self.config.training.save_only_model,
             eval_steps=self.config.training.eval_steps,
             warmup_steps=self.config.training.warmup_steps,
             bf16=self.config.training.bf16,

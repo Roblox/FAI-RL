@@ -148,6 +148,7 @@ def test_training_args_keep_dataset_columns_for_the_reward():
     trainer = object.__new__(GRPOVLMTrainer)
     trainer.logger = logging.getLogger("test_grpo_vlm_args")
     trainer.config = SimpleNamespace(
+        model=SimpleNamespace(trust_remote_code=False),
         training=TrainingConfig(
             output_dir="out",
             num_generations=4,

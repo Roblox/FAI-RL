@@ -3,7 +3,6 @@ Main inference script for model inference.
 """
 
 import argparse
-import gc
 import torch
 import os
 import json, csv
@@ -22,13 +21,13 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-import yaml
 import pandas as pd
 import requests
 import re
 import warnings
 import subprocess
 import datetime
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Dict, Any, List, NamedTuple, Optional, Union
 from transformers import (
     AutoTokenizer,
@@ -36,7 +35,8 @@ from transformers import (
     AutoProcessor,
     AutoModelForImageTextToText,
 )
-from utils.api_utils import generate_response_by_api
+from utils import result_shards
+from utils.api_utils import ApiRequestError, HostedApiClient
 from utils.image_utils import fetch_image
 from utils.media_utils import collect_media_sources
 from utils.structured_output import (
@@ -62,10 +62,9 @@ warnings.filterwarnings("ignore", category=UserWarning, module="pydantic._intern
 warnings.filterwarnings("ignore", message=".*'repr' attribute.*has no effect.*")
 warnings.filterwarnings("ignore", message=".*'frozen' attribute.*has no effect.*")
 from pathlib import Path
-from peft import PeftConfig
 
 from core.config import ExperimentConfig
-from core.peft_lora import peft_model_from_pretrained
+from core.merge import load_merged_adapter, merge_adapter, resolve_adapter_base
 from utils.config_validation import validate_api_config
 from utils.recipe_overrides import apply_overrides_to_recipe, load_recipe_from_yaml
 from utils.logging_utils import setup_logging, SafeLogger
@@ -704,13 +703,15 @@ def _build_model_load_kwargs():
         # Data-parallel inference runs one full replica per GPU. Do not use
         # device_map="auto" here: every rank can see all GPUs and would otherwise
         # compete for GPU 0 or shard a replica across devices owned by other ranks.
-        device_map = {"": local_rank} if world_size > 1 else "auto"
+        # A torch.device, not the bare index: Qwen4 failed to load on a rank
+        # other than 0 with "'int' object has no attribute 'type'".
+        device_map = {"": torch.device("cuda", local_rank)} if world_size > 1 else "auto"
     else:
         device_map = {"": "cpu"}
     print(f"Running on {device_type.upper()} with dtype: {optimal_dtype}")
 
     model_load_kwargs: Dict[str, Any] = {
-        "torch_dtype": optimal_dtype,
+        "dtype": optimal_dtype,
         "device_map": device_map,
     }
     attn_impl = resolve_transformers_attn_implementation(False)
@@ -719,13 +720,19 @@ def _build_model_load_kwargs():
     return model_load_kwargs
 
 
+def _remote_code_kwargs(config) -> Dict[str, Any]:
+    """from_pretrained kwargs that let a model repo's own code load (inference.trust_remote_code)."""
+    return {"trust_remote_code": True} if getattr(config, "trust_remote_code", False) else {}
+
+
 def load_model_and_tokenizer(config):
     """Load model and tokenizer based on config."""
     import shutil
 
     model_identifier, is_local, _s3_tmp_dir = _resolve_model_identifier(config)
 
-    model_load_kwargs = _build_model_load_kwargs()
+    remote_code = _remote_code_kwargs(config)
+    model_load_kwargs = {**_build_model_load_kwargs(), **remote_code}
 
     print(f"Loading model from: {model_identifier}")
 
@@ -736,56 +743,22 @@ def load_model_and_tokenizer(config):
         is_peft_checkpoint = os.path.exists(adapter_config_path)
     
     if is_peft_checkpoint:
-        print("Detected PEFT/LoRA checkpoint, loading base model first...")
-        
-        # Load the PEFT config to get the base model name
-        peft_config = PeftConfig.from_pretrained(model_identifier)
-        base_model_name = peft_config.base_model_name_or_path
-        
-        print(f"Base model: {base_model_name}")
-        
-        # Load tokenizer from base model instead of checkpoint to avoid conversion issues
-        print("Loading tokenizer from base model...")
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(base_model_name)
-        except Exception as e:
-            print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
-            tokenizer = AutoTokenizer.from_pretrained(
-                base_model_name,
-                trust_remote_code=True
-            )
-        
-        # Load base model first WITHOUT adapter
-        print("Loading base model...")
-        model = AutoModelForCausalLM.from_pretrained(
+        base_model_name = resolve_adapter_base(model_identifier)
+        print(f"Detected PEFT/LoRA checkpoint; base model: {base_model_name}")
+        model, tokenizer = load_merged_adapter(
+            model_identifier,
             base_model_name,
-            **model_load_kwargs,
+            is_vlm=False,
+            model_load_kwargs=_build_model_load_kwargs(),
+            trust_remote_code=getattr(config, "trust_remote_code", False),
         )
-
-        # Match the same padding/embedding policy used during training. Legacy
-        # adapters that stored resized embeddings are handled explicitly.
-        tokenizer = prepare_tokenizer_with_model(
-            tokenizer,
-            model,
-            adapter_path=model_identifier,
-            logger=logger,
-        )
-        
-        # Now load the PEFT adapter
-        print("Loading PEFT adapter...")
-        model = peft_model_from_pretrained(model, model_identifier)
-        
-        # Merge adapter weights for faster inference
-        print("Merging adapter weights...")
-        model = model.merge_and_unload()
-        
     else:
         # Regular model loading (non-PEFT) - can be local or from HuggingFace hub
         print(f"Loading regular model from {'local path' if is_local else 'HuggingFace hub'}...")
         
         # Load tokenizer
         try:
-            tokenizer = AutoTokenizer.from_pretrained(model_identifier)
+            tokenizer = AutoTokenizer.from_pretrained(model_identifier, **remote_code)
         except Exception as e:
             print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
             tokenizer = AutoTokenizer.from_pretrained(
@@ -919,7 +892,8 @@ def load_vlm_model_and_processor(config):
 
     model_identifier, is_local, _s3_tmp_dir = _resolve_model_identifier(config)
 
-    model_load_kwargs = _build_model_load_kwargs()
+    remote_code = _remote_code_kwargs(config)
+    model_load_kwargs = {**_build_model_load_kwargs(), **remote_code}
 
     print(f"Loading VLM from: {model_identifier}")
 
@@ -929,30 +903,19 @@ def load_vlm_model_and_processor(config):
         is_peft_checkpoint = os.path.exists(adapter_config_path)
 
     if is_peft_checkpoint:
-        print("Detected PEFT/LoRA checkpoint, loading base VLM first...")
-        peft_config = PeftConfig.from_pretrained(model_identifier)
-        base_model_name = peft_config.base_model_name_or_path
-        print(f"Base model: {base_model_name}")
-
-        # The trainer saves the processor alongside the adapter; prefer that so
-        # any processor tweaks are preserved, falling back to the base model.
-        try:
-            processor = AutoProcessor.from_pretrained(model_identifier)
-        except Exception:
-            processor = AutoProcessor.from_pretrained(base_model_name)
-
-        print("Loading base VLM...")
-        model = AutoModelForImageTextToText.from_pretrained(base_model_name, **model_load_kwargs)
-
-        print("Loading PEFT adapter...")
-        model = peft_model_from_pretrained(model, model_identifier)
-
-        print("Merging adapter weights...")
-        model = model.merge_and_unload()
+        base_model_name = resolve_adapter_base(model_identifier)
+        print(f"Detected PEFT/LoRA checkpoint; base VLM: {base_model_name}")
+        model, processor = load_merged_adapter(
+            model_identifier,
+            base_model_name,
+            is_vlm=True,
+            model_load_kwargs=_build_model_load_kwargs(),
+            trust_remote_code=getattr(config, "trust_remote_code", False),
+        )
     else:
         # Regular VLM (local dir or HuggingFace hub), no adapter.
         print(f"Loading regular VLM from {'local path' if is_local else 'HuggingFace hub'}...")
-        processor = AutoProcessor.from_pretrained(model_identifier)
+        processor = AutoProcessor.from_pretrained(model_identifier, **remote_code)
         model = AutoModelForImageTextToText.from_pretrained(model_identifier, **model_load_kwargs)
 
     # VLM tokenizers usually define a pad token; fall back to eos only if missing.
@@ -1124,6 +1087,12 @@ def _check_output_columns(config, is_multi_checkpoint):
         generated += [config.parse_ok_column, config.schema_error_column, config.reasoning_column]
     if getattr(config, 'messages_column', None):
         generated.append(config.tool_calls_column)
+    if _uses_api(config):
+        generated += [
+            *_api_status_columns(config),
+            config.reasoning_column,
+            *([config.messages_output_column] if config.messages_output_column else []),
+        ]
     duplicates = sorted({col for col in generated if generated.count(col) > 1})
     if duplicates:
         raise ValueError(f"output columns {duplicates} are set more than once; give each a unique name")
@@ -1133,6 +1102,386 @@ def _check_output_columns(config, is_multi_checkpoint):
             f"dataset_columns {clashes} clash with generated output columns; rename them "
             "in the dataset or set response_column / confidence_column in the recipe"
         )
+
+
+def _load_inference_rows(config):
+    """Load the dataset split, keeping only the first max_rows rows when set."""
+    data_split = load_raw_dataset(config)
+    max_rows = getattr(config, 'max_rows', None)
+    if max_rows is not None and len(data_split) > max_rows:
+        if hasattr(data_split, 'select'):
+            data_split = data_split.select(range(max_rows))
+        else:
+            data_split = data_split[:max_rows]
+        print(f"Limiting inference to the first {max_rows} rows (max_rows)")
+    return data_split
+
+
+def _uses_api(config) -> bool:
+    """API mode: a model id plus api_key or api_key_env."""
+    return getattr(config, 'model', None) is not None and (
+        getattr(config, 'api_key', None) is not None
+        or getattr(config, 'api_key_env', None) is not None
+    )
+
+
+def _api_status_columns(config):
+    return [
+        config.row_id_column,
+        config.status_column,
+        config.error_column,
+        config.finish_reason_column,
+        f"{config.usage_columns}prompt_tokens",
+        f"{config.usage_columns}completion_tokens",
+    ]
+
+
+# Rows checked for "every request failed authentication" when shard_rows is 0.
+_API_FAIL_FAST_ROWS = 100
+_API_LOG_EVERY_ROWS = 100
+
+
+def _api_row_prompt(config, example):
+    """Return (system_text, user_text) for one API request."""
+    if config.split_mode:
+        messages = build_chat_messages(config, example)
+        system_text = messages[0]["content"] if messages[0]["role"] == "system" else None
+        return system_text, messages[-1]["content"]
+    return None, format_template_prompt(config.system_prompt, example, config)
+
+
+# OpenAI "length", Anthropic "max_tokens", Gemini "MAX_TOKENS".
+_TOKEN_LIMIT_FINISH_REASONS = {"length", "max_tokens"}
+
+
+def _hit_token_limit(finish_reason):
+    return isinstance(finish_reason, str) and finish_reason.lower() in _TOKEN_LIMIT_FINISH_REASONS
+
+
+# OpenAI "content_filter", Anthropic "refusal", Gemini SAFETY / RECITATION / ...
+_FILTERED_FINISH_REASONS = {
+    "content_filter", "refusal", "safety", "recitation", "blocklist",
+    "prohibited_content", "spii", "image_safety",
+}
+
+
+def _was_filtered(finish_reason):
+    return isinstance(finish_reason, str) and finish_reason.lower() in _FILTERED_FINISH_REASONS
+
+
+def _api_infer_row(client, config, example, row_id, debug=False):
+    """Run one row through the API; returns (result row, failed authentication).
+
+    The row's status is "ok", "truncated" (stopped at max_new_tokens),
+    "filtered" (stopped by the provider's content filter) or "error"; only
+    "ok" rows get a messages_output_column conversation.
+    """
+    system_text, user_text = _api_row_prompt(config, example)
+    completion, error, auth_failure = None, None, False
+    try:
+        completion = client.complete(user_text, system_text)
+    except ApiRequestError as e:
+        error, auth_failure = str(e), e.is_auth_failure
+    except Exception as e:  # noqa: BLE001 - one bad row must not stop the run
+        error = client.redact(f"{type(e).__name__}: {e}")
+
+    status = "error" if not completion else "ok"
+    if completion and _hit_token_limit(completion.finish_reason):
+        status = "truncated"
+        error = (
+            f"stopped at max_new_tokens ({config.max_new_tokens}) before the answer finished; "
+            "thinking models spend part of it on reasoning"
+        )
+    elif completion and _was_filtered(completion.finish_reason):
+        status = "filtered"
+        error = f"stopped by the provider's content filter (finish_reason={completion.finish_reason})"
+    row = {col: example.get(col, "") for col in config.dataset_columns}
+    row[config.response_column] = completion.text if completion else None
+    row[config.confidence_column] = None
+    row[config.row_id_column] = row_id
+    row[config.status_column] = status
+    row[config.error_column] = error
+    row[config.finish_reason_column] = completion.finish_reason if completion else None
+    row[f"{config.usage_columns}prompt_tokens"] = completion.prompt_tokens if completion else None
+    row[f"{config.usage_columns}completion_tokens"] = (
+        completion.completion_tokens if completion else None
+    )
+    row[config.reasoning_column] = completion.reasoning if completion else None
+    if config.messages_output_column:
+        conversation = None
+        if status == "ok":
+            conversation = [
+                *([{"role": "system", "content": system_text}] if system_text else []),
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": completion.text},
+            ]
+        row[config.messages_output_column] = conversation
+
+    if error:
+        logger.warning(f"Row {row_id} {'failed' if status == 'error' else status}: {error}")
+    elif debug:
+        preview = completion.text[:200] + ("...[truncated]" if len(completion.text) > 200 else "")
+        print(f"DEBUG - Row {row_id} response (truncated): {preview}")
+    return row, auth_failure
+
+
+# Settings that shape each request; a resume with different values is refused.
+# max_rows is left out so a rerun can extend the run.
+_API_RUN_FIELDS = (
+    "model", "api_endpoint", "api_extra_body", "api_max_tokens_field", "max_new_tokens",
+    "temperature", "top_p", "system_prompt", "user_prompt", "choice_labels",
+    "dataset_name", "dataset_subset", "dataset_split", "dataset_columns",
+)
+
+
+def _api_run_record(config):
+    return result_shards.json_safe(
+        {name: getattr(config, name, None) for name in _API_RUN_FIELDS}
+    )
+
+
+def _check_resume_matches(config, shard_dir, has_shards):
+    """Refuse to resume shards written with other request settings."""
+    current = _api_run_record(config)
+    stored = result_shards.read_run_file(shard_dir)
+    if has_shards and stored is not None and stored != current:
+        changed = sorted(
+            name for name in set(stored) | set(current) if stored.get(name) != current.get(name)
+        )
+        raise ValueError(
+            f"{shard_dir} holds results from a run with different {', '.join(changed)}; "
+            "use a new output_file or delete the shards to start over"
+        )
+    if stored != current:
+        return result_shards.write_run_file(shard_dir, current)
+    return None
+
+
+def _check_resumed_row(config, data_split, row, shard_dir):
+    """A resumed row must still hold the dataset values of its row id."""
+    row_id = row[config.row_id_column]
+    example = data_split[row_id]
+    for col in config.dataset_columns:
+        expected = json.loads(result_shards.dumps_row({"v": example.get(col, "")}))["v"]
+        if row.get(col) != expected:
+            raise ValueError(
+                f"row {row_id} of the dataset no longer matches {shard_dir} (column {col!r}); "
+                "the dataset changed or was reordered. Use a new output_file or delete the shards"
+            )
+
+
+def _run_api_inference(config, debug=False):
+    """Hosted-API inference: concurrent requests, retries, shards, resume, progress.
+
+    Exits normally when some rows fail (they carry status "error" and are sent
+    again on resume); raises on setup errors and when every request of the
+    first shard fails.
+    """
+    # Resolves api_key_env first so a missing key fails before any work.
+    client = HostedApiClient(config)
+    print(f"Using API inference with model: {config.model}")
+
+    print(f"Loading dataset: {config.dataset_name}")
+    data_split = _load_inference_rows(config)
+    total = len(data_split)
+    print(f"Loaded {total} rows")
+    _check_output_columns(config, False)
+    if not config.split_mode and not has_template_placeholders(config.system_prompt):
+        raise ValueError(
+            "system_prompt configuration is missing in the template, "
+            "or the required placeholder is not present in system_prompt."
+        )
+
+    output_file = config.output_file
+    output_dir = os.path.dirname(output_file)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    s3 = result_shards.S3Target.from_config(config)
+    row_id_col, status_col, usage_prefix = (
+        config.row_id_column, config.status_column, config.usage_columns
+    )
+    shard_rows = config.shard_rows
+    shard_dir = result_shards.shard_dir(output_file)
+    progress_file = result_shards.progress_path(output_file, config.progress_file)
+
+    counts = result_shards.RowCounts()
+    done_ids = set()
+    next_part = 0
+    if shard_rows:
+        if s3 is not None:
+            copied = s3.download_missing_shards(shard_dir)
+            if copied:
+                print(f"Downloaded {copied} existing shard(s) from S3")
+        run_file = _check_resume_matches(
+            config, shard_dir, bool(result_shards.shard_paths(shard_dir))
+        )
+        if run_file and s3 is not None:
+            s3.upload(run_file, f"{result_shards.SHARD_DIR}/{result_shards.RUN_FILE}")
+        retried = 0
+        for row in result_shards.iter_shard_rows(shard_dir, row_id_col, total):
+            if row.get(status_col) == "error":
+                retried += 1
+                continue
+            _check_resumed_row(config, data_split, row, shard_dir)
+            done_ids.add(row[row_id_col])
+            counts.add(row, status_col, usage_prefix)
+        next_part = result_shards.next_shard_index(shard_dir)
+        if done_ids or retried:
+            print(
+                f"Resuming: {len(done_ids)}/{total} rows already finished in {shard_dir}; "
+                f"sending {retried} failed row(s) again"
+            )
+
+    def publish_progress(state):
+        if not progress_file:
+            return
+        record = result_shards.progress_record(total, counts, state)
+        result_shards.write_text_atomic(progress_file, json.dumps(record, indent=2))
+        if s3 is not None:
+            s3.upload(progress_file, os.path.basename(progress_file))
+
+    def flush_shard(rows):
+        nonlocal next_part
+        path = result_shards.write_shard(shard_dir, next_part, rows, row_id_col)
+        if s3 is not None:
+            s3.upload(path, f"{result_shards.SHARD_DIR}/{os.path.basename(path)}")
+        next_part += 1
+        publish_progress("running")
+        print(
+            f"Wrote {path}: {counts.done}/{total} rows done "
+            f"({counts.describe()})"
+        )
+
+    publish_progress("running")
+    pending = [idx for idx in range(total) if idx not in done_ids]
+    print(
+        f"Sending {len(pending)} requests to {config.api_endpoint} "
+        f"(concurrency={config.api_concurrency})"
+    )
+    fail_fast_rows = min(len(pending), shard_rows or _API_FAIL_FAST_ROWS)
+    # Earlier answers prove the endpoint works, so resent rows that keep
+    # failing for their own reasons must not stop the run.
+    resumed_successes = counts.done > 0
+    first_results = []  # (row, auth failure) of the first finished rows
+    buffer = []  # finished rows not yet in a shard
+    results = []  # every row when shard_rows is 0
+
+    def check_fail_fast(force=False):
+        if fail_fast_rows == 0 or len(first_results) < (1 if force else fail_fast_rows):
+            return
+        if not all(row[status_col] == "error" for row, _ in first_results):
+            return
+        n = len(first_results)
+        if all(auth_failure for _, auth_failure in first_results):
+            raise RuntimeError(
+                f"API authentication failed (HTTP 401/403) for all {n} "
+                f"requests of the first shard to {config.api_endpoint}; check the API key "
+                "and auth header settings (api_key / api_key_env / api_auth_header)"
+            )
+        if resumed_successes:
+            return
+        raise RuntimeError(
+            f"all {n} requests of the first shard to {config.api_endpoint} failed; "
+            f"check model, api_endpoint and api_extra_body. First error: "
+            f"{first_results[0][0][config.error_column]}"
+        )
+
+    pool = ThreadPoolExecutor(max_workers=config.api_concurrency)
+    try:
+        in_flight = {}
+        queue = iter(pending)
+        max_in_flight = config.api_concurrency * 2
+
+        def submit_more():
+            while len(in_flight) < max_in_flight:
+                idx = next(queue, None)
+                if idx is None:
+                    return
+                future = pool.submit(_api_infer_row, client, config, data_split[idx], idx, debug)
+                in_flight[future] = idx
+
+        submit_more()
+        new_rows = 0
+        while in_flight:
+            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for future in finished:
+                in_flight.pop(future)
+                row, auth_failure = future.result()
+                new_rows += 1
+                if len(first_results) < fail_fast_rows:
+                    first_results.append((row, auth_failure))
+                    check_fail_fast()
+                counts.add(row, status_col, usage_prefix)
+                if shard_rows:
+                    buffer.append(row)
+                    if len(buffer) >= shard_rows:
+                        flush_shard(buffer)
+                        buffer = []
+                else:
+                    results.append(row)
+                    if new_rows % _API_LOG_EVERY_ROWS == 0:
+                        print(
+                            f"Processed {counts.done}/{total} rows "
+                            f"({counts.describe()})"
+                        )
+            submit_more()
+        check_fail_fast(force=True)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+    if buffer:
+        flush_shard(buffer)
+
+    if shard_rows:
+        counts = result_shards.RowCounts()
+
+        def merged_rows():
+            for row in result_shards.iter_shard_rows(shard_dir, row_id_col, total):
+                counts.add(row, status_col, usage_prefix)
+                yield row
+
+        if result_shards.is_jsonl(output_file):
+            result_shards.write_jsonl_lines(
+                output_file, (result_shards.dumps_row(row) for row in merged_rows())
+            )
+        else:
+            result_shards.write_results(list(merged_rows()), output_file)
+    else:
+        results.sort(key=lambda row: row[row_id_col])
+        result_shards.write_results(results, output_file)
+
+    print(f"\nResults saved to: {output_file}")
+    print(f"Finished {counts.done}/{total} rows: {counts.describe()}")
+
+    summary = {
+        'total_examples': total,
+        'num_checkpoints': 1,
+        'total_expected_results': total,
+        'successful_examples': counts.ok,
+        'truncated_examples': counts.truncated,
+        'filtered_examples': counts.filtered,
+        'failed_examples': counts.error,
+        'prompt_tokens': counts.prompt_tokens,
+        'completion_tokens': counts.completion_tokens,
+        'config': config.to_dict(),
+        'inference_type': 'api',
+        'model_info': config.model,
+        'dataset_name': config.dataset_name,
+        'dataset_columns_used': config.dataset_columns,
+        'system_prompt': config.system_prompt,
+    }
+    summary_file = result_shards.summary_path(output_file)
+    result_shards.write_text_atomic(
+        summary_file, json.dumps(result_shards.json_safe(summary), indent=2, ensure_ascii=False)
+    )
+    print(f"Summary saved to: {summary_file}")
+
+    if s3 is not None:
+        for local_file in (output_file, summary_file):
+            s3.upload(local_file, os.path.basename(local_file))
+        print(f"Results uploaded to s3://{s3.bucket}/{s3.prefix}/")
+    publish_progress("completed")
+    return summary
 
 
 _VLLM_MODEL_PATH_FILE = "model_path"
@@ -1147,8 +1496,8 @@ def _prepare_vllm_model(config, is_vlm, work_dir):
     """Return a model vLLM can load: a Hub id, a local dir, or a merged copy in work_dir.
 
     s3:// checkpoints are downloaded into work_dir. vLLM cannot load a PEFT
-    adapter as a model, so adapters are merged into their base model with the
-    transformers loaders and saved to work_dir.
+    adapter as a model, so adapters are merged into their base model via the
+    canonical ``core.merge.merge_adapter`` helper and saved to work_dir.
     """
     import shutil
 
@@ -1158,20 +1507,17 @@ def _prepare_vllm_model(config, is_vlm, work_dir):
         return model_identifier
 
     merged_dir = os.path.join(work_dir, "merged")
-    original_model_path = config.model_path
-    config.model_path = model_identifier
-    try:
-        loader = load_vlm_model_and_processor if is_vlm else load_model_and_tokenizer
-        model, tokenizer = loader(config)
-    finally:
-        config.model_path = original_model_path
-    print(f"Saving merged model for vLLM to {merged_dir}")
-    model.save_pretrained(merged_dir)
-    tokenizer.save_pretrained(merged_dir)
-    del model, tokenizer
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    print(f"Merging PEFT adapter for vLLM into {merged_dir}")
+    merge_adapter(
+        adapter_path=model_identifier,
+        output_dir=merged_dir,
+        trust_remote_code=getattr(config, "trust_remote_code", False),
+        is_vlm=is_vlm,
+        model_load_kwargs=_build_model_load_kwargs(),
+        s3_region=getattr(config, "s3_region", None),
+        s3_endpoint_url=getattr(config, "s3_endpoint_url", None),
+        work_dir=work_dir,
+    )
     shutil.rmtree(download_dir, ignore_errors=True)
     return merged_dir
 
@@ -1189,12 +1535,13 @@ def _shared_vllm_model(config, is_vlm, work_dir, local_rank, world_size):
         return f.read()
 
 
-def _load_prompt_renderer(model_source, is_vlm):
+def _load_prompt_renderer(config, model_source, is_vlm):
     """The tokenizer (or VLM processor) that renders prompts the way the transformers path does."""
+    remote_code = _remote_code_kwargs(config)
     if is_vlm:
-        return AutoProcessor.from_pretrained(model_source)
+        return AutoProcessor.from_pretrained(model_source, **remote_code)
     try:
-        return AutoTokenizer.from_pretrained(model_source)
+        return AutoTokenizer.from_pretrained(model_source, **remote_code)
     except Exception as e:
         print(f"Warning: Failed to load tokenizer, trying with trust_remote_code=True: {e}")
         return AutoTokenizer.from_pretrained(model_source, trust_remote_code=True)
@@ -1242,7 +1589,7 @@ def _run_vllm_checkpoint(
         tempfile.gettempdir(), f"fai_rl_vllm_{run_id or uuid.uuid4().hex}_{checkpoint_idx}"
     )
     model_source = _shared_vllm_model(config, is_vlm, work_dir, local_rank, world_size)
-    renderer = _load_prompt_renderer(model_source, is_vlm)
+    renderer = _load_prompt_renderer(config, model_source, is_vlm)
     tokenizer = getattr(renderer, "tokenizer", renderer)
 
     json_schema = getattr(config, 'json_schema', None)
@@ -1336,10 +1683,8 @@ def run_inference(config, debug=False):
         _clear_rank_results(config.output_file, rank, world_size)
     run_id = _distributed_run_id(rank, world_size)
 
-    # Determine if we should use API or local model
-    # API requires both model and api_key
-    use_api = (hasattr(config, 'model') and config.model is not None) and \
-              (hasattr(config, 'api_key') and config.api_key is not None)
+    # API mode: model plus api_key or api_key_env
+    use_api = _uses_api(config)
 
     if config.use_vllm and get_device_type() != "cuda":
         logger.warning("Disabled vLLM inference (needs CUDA); generating with transformers")
@@ -1352,6 +1697,13 @@ def run_inference(config, debug=False):
             "VLM inference (image_columns set) is only supported for local models, "
             "not API endpoints. Remove image_columns or use model_paths."
         )
+    if use_api:
+        if world_size > 1:
+            raise ValueError(
+                "API inference runs in a single process; raise inference.api_concurrency "
+                "instead of launching multiple workers"
+            )
+        return _run_api_inference(config, debug=debug)
 
     # Determine checkpoint paths to process
     checkpoint_paths = []
@@ -1374,7 +1726,7 @@ def run_inference(config, debug=False):
     # Load dataset once (shared across all checkpoints). Same loader as training:
     # local/S3 files by extension (.jsonl, .json, .csv, .parquet); Hub ids + split.
     print(f"Loading dataset: {config.dataset_name}")
-    data_split = load_raw_dataset(config)
+    data_split = _load_inference_rows(config)
     print(f"Loaded {len(data_split)} rows")
     schema_column = getattr(config, 'json_schema_from_column', None)
     if schema_column:
@@ -1486,13 +1838,7 @@ def run_inference(config, debug=False):
                     _print_debug_prompt(dataset_idx, row_prompt)
 
                 # Choose the appropriate response generation method based on config
-                if use_api:
-                    response = generate_response_by_api(
-                        prompt=user_text if messages is not None else full_prompt,
-                        config=config,
-                        system_prompt=system_text if messages is not None else None,
-                    )
-                elif is_vlm:
+                if is_vlm:
                     # `tokenizer` holds the processor in VLM mode.
                     images = fetch_example_images(config, example)
                     videos, video_metadata = fetch_example_videos(config, example)
@@ -1641,7 +1987,10 @@ def run_inference(config, debug=False):
         df = pd.DataFrame(all_results)
 
     # Only rank 0 reaches this point in a distributed run.
-    df.to_csv(config.output_file, index=False, encoding='utf-8', quoting=csv.QUOTE_ALL)
+    if result_shards.is_jsonl(config.output_file):
+        result_shards.write_results(df.to_dict(orient="records"), config.output_file)
+    else:
+        df.to_csv(config.output_file, index=False, encoding='utf-8', quoting=csv.QUOTE_ALL)
     
     print(f"\nResults saved to: {config.output_file}")
     print(f"Processed {len(df)} examples successfully")
@@ -1681,8 +2030,7 @@ def run_inference(config, debug=False):
         'system_prompt': config.system_prompt
     }
     
-    # Save summary (keep as JSON, base filename on CSV output)
-    summary_file = config.output_file.replace('.csv', '_summary.json')
+    summary_file = result_shards.summary_path(config.output_file)
     with open(summary_file, 'w', encoding='utf-8') as f:
         json.dump(summary, f, indent=2, ensure_ascii=False)
 
@@ -1725,20 +2073,8 @@ def load_inference_recipe_with_overrides(args):
     if args.overrides:
         recipe_dict = apply_overrides_to_recipe(recipe_dict, args.overrides)
     
-    # Write temporary recipe file with overrides applied
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as tmp_file:
-        yaml.dump(recipe_dict, tmp_file, sort_keys=False)
-        tmp_recipe_path = tmp_file.name
-    
-    try:
-        # Load using existing config loader
-        config = ExperimentConfig.load_inference_config(tmp_recipe_path)
-    finally:
-        # Clean up temporary file
-        os.unlink(tmp_recipe_path)
-    
-    return config
+    # Build the config in memory so recipe secrets are never copied to disk.
+    return ExperimentConfig.inference_config_from_dict(recipe_dict)
 
 
 def main():
@@ -1760,8 +2096,7 @@ def main():
     config = load_inference_recipe_with_overrides(args)
     
     # Determine inference type
-    use_api = hasattr(config, 'api_key') and config.api_key and \
-              hasattr(config, 'model') and config.model
+    use_api = _uses_api(config)
     
     if rank == 0:
         print("Starting inference with the following configuration:")
@@ -1802,9 +2137,8 @@ def main():
         
     except Exception as e:
         print(f"Rank {rank} inference failed with error: {str(e)}")
-        if args.debug:
-            import traceback
-            traceback.print_exc()
+        import traceback
+        traceback.print_exc()
         raise
     finally:
         if torch.distributed.is_available() and torch.distributed.is_initialized():

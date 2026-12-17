@@ -233,6 +233,9 @@ class GRPOTrainer(BaseTrainer):
             prediction_loss_only=self.config.training.prediction_loss_only,
             report_to=report_to,
             ddp_find_unused_parameters=self.config.training.ddp_find_unused_parameters,
+            # TRL loads the processing class from the model repo itself, so repo-code
+            # tokenizers (Qwen4) need this too, not only the model load.
+            trust_remote_code=self.config.model.trust_remote_code,
             # GRPO specific parameters
             num_generations=self.config.training.num_generations,
             max_completion_length=self.config.data.max_length - self.config.data.max_prompt_length,

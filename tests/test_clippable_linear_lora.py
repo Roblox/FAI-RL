@@ -365,3 +365,74 @@ def test_peft_model_from_pretrained_reregisters_custom_modules(monkeypatch):
     assert config is not None
     assert config._custom_modules
     assert Gemma4ClippableLinear in config._custom_modules
+
+
+def test_merge_and_unload_preserves_clippable_linear_and_state_dict():
+    """merge_and_unload keeps Gemma4ClippableLinear, its clip buffers, and .linear.weight keys."""
+    torch.manual_seed(0)
+    base = _LanguageAndVision(hidden=8)
+    base.q_proj.input_min.fill_(-0.25)
+    base.q_proj.input_max.fill_(0.25)
+    base.q_proj.output_min.fill_(-0.5)
+    base.q_proj.output_max.fill_(0.5)
+    expected_keys = set(base.state_dict().keys())
+
+    cfg = _lora_config()
+    register_clippable_linear_lora(cfg)
+    peft_model = get_peft_model(base, cfg)
+    for name, param in peft_model.named_parameters():
+        if "lora_B" in name:
+            nn.init.ones_(param)
+
+    x = torch.randn(2, 8)
+    with torch.no_grad():
+        expected_out = peft_model.base_model.model(x)
+
+    merged = peft_model.merge_and_unload()
+
+    assert isinstance(merged.q_proj, Gemma4ClippableLinear)
+    assert isinstance(merged.vision_tower.q_proj, Gemma4ClippableLinear)
+    assert set(merged.state_dict().keys()) == expected_keys
+    assert torch.allclose(merged.q_proj.input_min, torch.tensor(-0.25))
+    assert torch.allclose(merged.q_proj.output_max, torch.tensor(0.5))
+    with torch.no_grad():
+        merged_out = merged(x)
+    assert torch.allclose(merged_out, expected_out, atol=1e-5)
+
+
+
+def test_merge_and_unload_syncs_clip_buffers_after_dtype_cast():
+    """Buffers move with the LoRA wrapper; the returned wrapper must carry the moved copies."""
+    base = _LanguageAndVision(hidden=8)
+    cfg = _lora_config()
+    register_clippable_linear_lora(cfg)
+    peft_model = get_peft_model(base, cfg)
+    peft_model.to(torch.float64)
+
+    merged = peft_model.merge_and_unload()
+
+    assert merged.q_proj.input_min.dtype == torch.float64
+    assert merged.vision_tower.q_proj.output_max.dtype == torch.float64
+
+
+def test_unload_without_merge_restores_clippable_linear_and_base_output():
+    torch.manual_seed(0)
+    base = _LanguageAndVision(hidden=8)
+    x = torch.randn(2, 8)
+    with torch.no_grad():
+        expected = base.q_proj(x)
+    expected_keys = set(base.state_dict().keys())
+
+    cfg = _lora_config()
+    register_clippable_linear_lora(cfg)
+    peft_model = get_peft_model(base, cfg)
+    for name, param in peft_model.named_parameters():
+        if "lora_B" in name:
+            nn.init.ones_(param)
+
+    unloaded = peft_model.unload()
+
+    assert isinstance(unloaded.q_proj, Gemma4ClippableLinear)
+    assert set(unloaded.state_dict().keys()) == expected_keys
+    with torch.no_grad():
+        assert torch.allclose(unloaded.q_proj(x), expected, atol=1e-5)

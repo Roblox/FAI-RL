@@ -1941,9 +1941,10 @@ def run_inference(config, debug=False):
             del model
             del tokenizer
             # Clear GPU cache based on device type
-            if torch.cuda.is_available():
+            device_type = get_device_type()
+            if device_type == "cuda":
                 torch.cuda.empty_cache()
-            elif hasattr(torch, 'mps') and hasattr(torch.mps, 'empty_cache'):
+            elif device_type == "mps":
                 torch.mps.empty_cache()
     
     # Create output directory if it doesn't exist

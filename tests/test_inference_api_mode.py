@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -822,7 +823,15 @@ def test_distilled_jsonl_error_rows_are_skipped_by_sft_conversations(
 # ---------------------------------------------------------------------------
 
 
-def test_local_inference_jsonl_output_and_summary_path(monkeypatch, tmp_path):
+@pytest.mark.parametrize("device", ["cpu", "cuda", "mps"])
+def test_local_inference_jsonl_output_and_summary_path(monkeypatch, tmp_path, device):
+    # PyTorch exposes torch.mps.empty_cache even when the MPS backend is unavailable.
+    cleared = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: device == "cuda")
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: device == "mps")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: cleared.append("cuda"))
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: cleared.append("mps"))
+
     output_file = tmp_path / "results.jsonl"
     config = InferenceConfig(
         model_paths=["checkpoint-100"],
@@ -840,6 +849,7 @@ def test_local_inference_jsonl_output_and_summary_path(monkeypatch, tmp_path):
     )
     inference_module.run_inference(config)
 
+    assert cleared == ([] if device == "cpu" else [device])
     assert _read_jsonl(output_file) == [
         {"question": "Why?", "response": "Because.", "confidence": 0.75}
     ]

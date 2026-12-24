@@ -820,54 +820,40 @@ class InferenceConfig:
 
 
 @dataclass
-class EvaluationConfig:
-    """Configuration for evaluation settings."""
-    # Model configuration - either model_paths (for local models) or model (for API models)
-    # model_paths: List of checkpoint paths for batch evaluation
-    model_paths: Optional[List[str]] = None
-    model: Optional[str] = None
-    
-    # API configuration
-    api_endpoint: Optional[str] = None
-    api_key: Optional[str] = None
-    
-    # Dataset configuration
+class EvaluationConfig(InferenceConfig):
+    """Configuration for evaluation settings.
+
+    Evaluation runs the inference pipeline with this config, so it is an
+    InferenceConfig: every inference setting and its checks are inherited.
+    Only evaluation's own settings and its own defaults are declared here.
+    """
+    # Dataset configuration (evaluation's own defaults)
     dataset_name: str = "cais/mmlu"
-    dataset_subset: Optional[str] = None
-    dataset_split: str = "test" 
     output_file: str = "outputs/evaluation_results.csv"
-    system_prompt: str = ""
-    
+
     # Dataset column configuration
     dataset_columns: List[str] = field(default_factory=lambda: ["question", "choices", "answer"])
     ground_truth_column: str = "answer"
-    response_column: str = "response"
-    checkpoint_column: str = "checkpoint"  # Column name for checkpoint identifier in multi-checkpoint evaluation
-    
+
     # Prompt configuration
     prompt_template: Optional[str] = None
-    
+
     # Multiple choice configuration
     choice_labels: List[str] = field(default_factory=lambda: ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"])
-    
-    # S3 connection settings (used when model_paths entries start with s3://)
-    s3_region: Optional[str] = None
-    s3_endpoint_url: Optional[str] = None
 
-    # S3 result upload settings
-    s3_upload_results: bool = False
-    s3_bucket: str = ""
-    s3_prefix: str = ""
-    s3_uploader: str = "auto"
-
-    # Generation parameters
-    temperature: float = 1.0
-    top_p: float = 0.9
+    # Generation parameters (evaluation's own defaults)
     max_new_tokens: int = 10
     do_sample: bool = False
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {k: v for k, v in self.__dict__.items() if not k.startswith('_')}
+    def __post_init__(self):
+        super().__post_init__()
+        if self.max_rows is not None:
+            # A limit smaller than the split would leave fewer predictions
+            # than ground truths because evaluation scores the whole split.
+            raise ValueError(
+                "evaluation.max_rows is not supported: evaluation scores every row of "
+                "the split; choose a smaller dataset_split or dataset_subset instead"
+            )
 
 
 @dataclass

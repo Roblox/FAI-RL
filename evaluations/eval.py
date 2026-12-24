@@ -14,7 +14,6 @@ import subprocess
 import datetime
 from typing import Dict, List, Tuple, Any, Optional, Union
 from types import SimpleNamespace
-import numpy as np
 
 # Suppress Pydantic warnings from dependencies (TRL/transformers)
 warnings.filterwarnings("ignore", category=UserWarning, module="pydantic._internal._generate_schema")
@@ -32,6 +31,7 @@ from inference.inference import run_inference, load_model_and_tokenizer, generat
 from utils.api_utils import generate_response_by_api
 from utils.dataset_utils import load_raw_dataset
 from utils.recipe_overrides import apply_overrides_to_recipe, load_recipe_from_yaml
+from utils.result_shards import json_safe
 from utils.logging_utils import setup_logging, SafeLogger
 
 # Import dataset-specific evaluation utilities
@@ -131,7 +131,15 @@ def run_inference_for_evaluation(config: Union[ExperimentConfig, EvaluationConfi
     
     # Load the inference results
     # Both InferenceConfig and EvaluationConfig define output_file attribute.
-    results_df = pd.read_csv(config.output_file)  # type: ignore[attr-defined]
+    # Replies and checkpoint names are text: read them back as written, so an empty reply
+    # stays "" (not NaN), and "None", "18" or a checkpoint named "001" stay strings.
+    text_columns = [
+        getattr(config, 'response_column', 'response'),
+        getattr(config, 'checkpoint_column', 'checkpoint'),
+    ]
+    results_df = pd.read_csv(  # type: ignore[attr-defined]
+        config.output_file, dtype={column: str for column in text_columns}, keep_default_na=False
+    )
     print(f"Loaded {len(results_df)} inference results from {config.output_file}")  # type: ignore[attr-defined]
     
     return results_df
@@ -282,6 +290,14 @@ def run_comprehensive_evaluation(recipe_path: str,
             print("Multi-checkpoint evaluation detected...")
             unique_checkpoints = inference_results[checkpoint_col].unique()
             print(f"Found {len(unique_checkpoints)} checkpoint(s)")
+
+            # Inference skips a row whose generation raised, so a checkpoint that failed
+            # on every row has no rows here. Do not report the comparison without it.
+            configured = getattr(config, 'model_paths', None) or []
+            if len(configured) > 1:  # inference writes the checkpoint column only then
+                missing = [path for path in configured if path not in set(unique_checkpoints)]
+                if missing:
+                    raise ValueError(f"No predictions for checkpoint(s): {missing}")
             
             all_metrics = {}
             all_detailed_results = {}
@@ -395,22 +411,11 @@ def run_comprehensive_evaluation(recipe_path: str,
             'timestamp': timestamp
         }
 
-        def convert_to_python_types(obj):
-            if isinstance(obj, dict):
-                return {k: convert_to_python_types(v) for k, v in obj.items()}
-            elif isinstance(obj, list):
-                return [convert_to_python_types(v) for v in obj]
-            elif isinstance(obj, (np.integer, np.int64)):
-                return int(obj)
-            elif isinstance(obj, (np.floating, np.float32, np.float64)):
-                return float(obj)
-            else:
-                return obj
-
         eval_summary_file = config.output_file.replace('.csv', '-eval-summary.json')
         os.makedirs(os.path.dirname(eval_summary_file), exist_ok=True)
         with open(eval_summary_file, 'w') as f:
-            json.dump(convert_to_python_types(evaluation_results), f, indent=2)
+            # Dataset cells can be numpy arrays (the choices of a multiple-choice question).
+            json.dump(json_safe(evaluation_results), f, indent=2)
 
         # Save detailed results as CSV too
         detailed_df = pd.DataFrame(detailed_results)
@@ -439,9 +444,13 @@ def run_comprehensive_evaluation(recipe_path: str,
         print("\n" + "="*50)
         print("EVALUATION COMPLETED SUCCESSFULLY")
         print("="*50)
-        print(f"Overall Accuracy: {metrics['overall_accuracy']:.4f}")
-        print(f"Valid Accuracy: {metrics['valid_accuracy']:.4f}")
-        print(f"Extraction Success Rate: {metrics['extraction_success_rate']:.4f}")
+        # With several checkpoints, metrics holds one set per checkpoint.
+        for checkpoint, final_metrics in (metrics.items() if has_checkpoints else [(None, metrics)]):
+            if checkpoint is not None:
+                print(f"{checkpoint}:")
+            print(f"Overall Accuracy: {final_metrics['overall_accuracy']:.4f}")
+            print(f"Valid Accuracy: {final_metrics['valid_accuracy']:.4f}")
+            print(f"Extraction Success Rate: {final_metrics['extraction_success_rate']:.4f}")
         print("="*50)
         
         return evaluation_results
@@ -626,14 +635,16 @@ def main():
     print()
     
     try:
-        results = run_comprehensive_evaluation(
+        run_comprehensive_evaluation(
             recipe_path=args.recipe,
             debug=args.debug,
             overrides=args.overrides
         )
-        
-        return results
-        
+
+        # The fai-rl-eval script runs sys.exit(main()): returning the results dict
+        # would print it to stderr and exit with status 1.
+        return 0
+
     except Exception as e:
         print(f"Evaluation failed with error: {str(e)}")
         if args.debug:

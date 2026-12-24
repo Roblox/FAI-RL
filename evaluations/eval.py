@@ -290,6 +290,14 @@ def run_comprehensive_evaluation(recipe_path: str,
             print("Multi-checkpoint evaluation detected...")
             unique_checkpoints = inference_results[checkpoint_col].unique()
             print(f"Found {len(unique_checkpoints)} checkpoint(s)")
+
+            # Inference skips a row whose generation raised, so a checkpoint that failed
+            # on every row has no rows here. Do not report the comparison without it.
+            configured = getattr(config, 'model_paths', None) or []
+            if len(configured) > 1:  # inference writes the checkpoint column only then
+                missing = [path for path in configured if path not in set(unique_checkpoints)]
+                if missing:
+                    raise ValueError(f"No predictions for checkpoint(s): {missing}")
             
             all_metrics = {}
             all_detailed_results = {}
@@ -447,9 +455,13 @@ def run_comprehensive_evaluation(recipe_path: str,
         print("\n" + "="*50)
         print("EVALUATION COMPLETED SUCCESSFULLY")
         print("="*50)
-        print(f"Overall Accuracy: {metrics['overall_accuracy']:.4f}")
-        print(f"Valid Accuracy: {metrics['valid_accuracy']:.4f}")
-        print(f"Extraction Success Rate: {metrics['extraction_success_rate']:.4f}")
+        # With several checkpoints, metrics holds one set per checkpoint.
+        for checkpoint, final_metrics in (metrics.items() if has_checkpoints else [(None, metrics)]):
+            if checkpoint is not None:
+                print(f"{checkpoint}:")
+            print(f"Overall Accuracy: {final_metrics['overall_accuracy']:.4f}")
+            print(f"Valid Accuracy: {final_metrics['valid_accuracy']:.4f}")
+            print(f"Extraction Success Rate: {final_metrics['extraction_success_rate']:.4f}")
         print("="*50)
         
         return evaluation_results
@@ -634,14 +646,16 @@ def main():
     print()
     
     try:
-        results = run_comprehensive_evaluation(
+        run_comprehensive_evaluation(
             recipe_path=args.recipe,
             debug=args.debug,
             overrides=args.overrides
         )
-        
-        return results
-        
+
+        # The fai-rl-eval script runs sys.exit(main()): returning the results dict
+        # would print it to stderr and exit with status 1.
+        return 0
+
     except Exception as e:
         print(f"Evaluation failed with error: {str(e)}")
         if args.debug:

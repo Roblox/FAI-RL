@@ -14,7 +14,6 @@ import subprocess
 import datetime
 from typing import Dict, List, Tuple, Any, Optional, Union
 from types import SimpleNamespace
-import numpy as np
 
 # Suppress Pydantic warnings from dependencies (TRL/transformers)
 warnings.filterwarnings("ignore", category=UserWarning, module="pydantic._internal._generate_schema")
@@ -32,6 +31,7 @@ from inference.inference import run_inference, load_model_and_tokenizer, generat
 from utils.api_utils import generate_response_by_api
 from utils.dataset_utils import load_raw_dataset
 from utils.recipe_overrides import apply_overrides_to_recipe, load_recipe_from_yaml
+from utils.result_shards import json_safe
 from utils.logging_utils import setup_logging, SafeLogger
 
 # Import dataset-specific evaluation utilities
@@ -411,22 +411,11 @@ def run_comprehensive_evaluation(recipe_path: str,
             'timestamp': timestamp
         }
 
-        def convert_to_python_types(obj):
-            if isinstance(obj, dict):
-                return {k: convert_to_python_types(v) for k, v in obj.items()}
-            elif isinstance(obj, list):
-                return [convert_to_python_types(v) for v in obj]
-            elif isinstance(obj, (np.integer, np.int64)):
-                return int(obj)
-            elif isinstance(obj, (np.floating, np.float32, np.float64)):
-                return float(obj)
-            else:
-                return obj
-
         eval_summary_file = config.output_file.replace('.csv', '-eval-summary.json')
         os.makedirs(os.path.dirname(eval_summary_file), exist_ok=True)
         with open(eval_summary_file, 'w') as f:
-            json.dump(convert_to_python_types(evaluation_results), f, indent=2)
+            # Dataset cells can be numpy arrays (the choices of a multiple-choice question).
+            json.dump(json_safe(evaluation_results), f, indent=2)
 
         # Save detailed results as CSV too
         detailed_df = pd.DataFrame(detailed_results)

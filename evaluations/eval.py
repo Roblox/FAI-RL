@@ -131,7 +131,15 @@ def run_inference_for_evaluation(config: Union[ExperimentConfig, EvaluationConfi
     
     # Load the inference results
     # Both InferenceConfig and EvaluationConfig define output_file attribute.
-    results_df = pd.read_csv(config.output_file)  # type: ignore[attr-defined]
+    # Replies and checkpoint names are text: read them back as written, so an empty reply
+    # stays "" (not NaN), and "None", "18" or a checkpoint named "001" stay strings.
+    text_columns = [
+        getattr(config, 'response_column', 'response'),
+        getattr(config, 'checkpoint_column', 'checkpoint'),
+    ]
+    results_df = pd.read_csv(  # type: ignore[attr-defined]
+        config.output_file, dtype={column: str for column in text_columns}, keep_default_na=False
+    )
     print(f"Loaded {len(results_df)} inference results from {config.output_file}")  # type: ignore[attr-defined]
     
     return results_df

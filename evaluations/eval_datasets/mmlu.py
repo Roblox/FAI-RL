@@ -32,46 +32,48 @@ def extract_multiple_choice_answer(text: str, choice_labels: Optional[List[str]]
     if match:
         return match.group(1)
     
+    # A label must be a whole word: the "C" in "The answer is clearly B" is not a choice.
+    label = r'([' + ''.join(choice_labels) + r'])\b'
+
     # Pattern 1: "The best/final/correct answer/option/choice is A" or "The answer/option is A"
-    pattern1 = r'(?:THE\s+)?(?:BEST|FINAL|CORRECT)?\s*(?:ANSWER|OPTION|CHOICE)\s+IS\s+([' + ''.join(choice_labels) + r'])'
+    pattern1 = r'(?:THE\s+)?(?:BEST|FINAL|CORRECT)?\s*(?:ANSWER|OPTION|CHOICE)\s+IS\s+' + label
     match = re.search(pattern1, text_upper)
     if match:
         return match.group(1)
     
     # Pattern 2: "Answer: A" (with optional additional text)
-    pattern2 = r'ANSWER:\s*([' + ''.join(choice_labels) + r'])'
+    pattern2 = r'ANSWER:\s*' + label
     match = re.search(pattern2, text_upper)
     if match:
         return match.group(1)
 
     # Pattern 3 for "option/answer/choice C is the best/final answer/option/choice"
-    pattern3 = r'(?:OPTION|ANSWER|CHOICE)\s+([' + ''.join(choice_labels) + r'])\s+IS\s+(?:THE\s+)?(?:BEST|FINAL)?\s*(?:ANSWER|OPTION|CHOICE)'
+    pattern3 = r'(?:OPTION|ANSWER|CHOICE)\s+' + label + r'\s+IS\s+(?:THE\s+)?(?:BEST|FINAL)?\s*(?:ANSWER|OPTION|CHOICE)'
     match = re.search(pattern3, text_upper)
     if match:
         return match.group(1)
 
     # Pattern 4: "the answer/option/choice is option/answer C" (e.g., "the answer is option C")
-    pattern4 = r'(?:THE\s+)?(?:ANSWER|OPTION|CHOICE)\s+IS\s+(?:OPTION|ANSWER|CHOICE)\s+([' + ''.join(choice_labels) + r'])'
+    pattern4 = r'(?:THE\s+)?(?:ANSWER|OPTION|CHOICE)\s+IS\s+(?:OPTION|ANSWER|CHOICE)\s+' + label
     match = re.search(pattern4, text_upper)
     if match:
         return match.group(1)
 
     # Pattern 5: "the best/final/correct answer/option/choice should/would/must be C" (with optional adjectives like "correct")
-    pattern5 = r'(?:THE\s+)?(?:BEST|FINAL|CORRECT)?\s*(?:ANSWER|OPTION|CHOICE)\s+(?:SHOULD|WOULD|MUST|COULD)\s+BE\s+([' + ''.join(choice_labels) + r'])'
+    pattern5 = r'(?:THE\s+)?(?:BEST|FINAL|CORRECT)?\s*(?:ANSWER|OPTION|CHOICE)\s+(?:SHOULD|WOULD|MUST|COULD)\s+BE\s+' + label
     match = re.search(pattern5, text_upper)
     if match:
         return match.group(1)
 
     # Pattern 6: "option/answer/choice D is correct" (e.g., "option D is correct")
-    pattern6 = r'(?:OPTION|ANSWER|CHOICE)\s+([' + ''.join(choice_labels) + r'])\s+IS\s+(?:THE\s+)?CORRECT'
+    pattern6 = r'(?:OPTION|ANSWER|CHOICE)\s+' + label + r'\s+IS\s+(?:THE\s+)?CORRECT'
     match = re.search(pattern6, text_upper)
     if match:
         return match.group(1)
 
-    # Pattern 7: Fallback to first character
-    first_char = text.strip().upper()[0]
-    
-    return first_char if first_char in choice_labels else None
+    # Pattern 7: Fallback to the label the response starts with
+    match = re.match(label, text_upper.strip())
+    return match.group(1) if match else None
 
 
 def convert_answer_index_to_letter(answer_index, choice_labels: Optional[List[str]] = None) -> Optional[str]:

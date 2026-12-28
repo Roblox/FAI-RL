@@ -31,6 +31,9 @@ def _normalize_number(s: str) -> str:
     # Remove leading zeros unless decimal like 0.x
     if re.fullmatch(r"0+[0-9]+", s):
         s = str(int(s))
+    # Drop trailing decimal zeros so "$18.00" matches a reference answer of "18"
+    if re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
+        s = s.rstrip("0").rstrip(".")
     return s
 
 
